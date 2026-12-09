@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/metrics"
 	"sync"
 	"syscall"
 	"time"
@@ -27,7 +28,6 @@ const (
 	failureBackoffStart = 10
 	maxBackoffSeconds   = 60
 	panicRestartDelay   = 10 * time.Second
-	shutdownSleep       = 500 * time.Millisecond
 	maxPanicRestarts    = 5             // Circuit breaker: max restarts per hour
 	panicRestartWindow  = 1 * time.Hour // Time window for panic restart tracking
 )
@@ -55,8 +55,8 @@ func (s *Service) updateActivityState(activityTime time.Time) {
 	s.state.Mutex.Lock()
 
 	s.state.LastActivity = activityTime
-	// SendKeysToTeams success implies at least one Teams window; set to 1 (actual enumeration would be redundant)
-	s.state.TeamsWindowCount = 1
+	// TeamsWindowCount is recorded by SendKeysToTeams from the actual
+	// enumeration (not assumed to be 1 here).
 	s.state.FailureStreak = 0
 	s.nextTeamsActivity = activityTime.Add(time.Duration(s.config.Interval) * time.Second)
 
@@ -73,9 +73,6 @@ func newTeamsManager(cfg *config.Config) *TeamsManager {
 		escalationCooldown: escalationCooldownDefault,
 		windowCache:        &windowCacheWithAtomics{},
 		cacheTTL:           windowCacheTTLDefault,
-		enumContext: &WindowEnumContext{
-			teamsExecutables: teamsExecutables,
-		},
 	}
 }
 
@@ -118,6 +115,7 @@ func NewService(cfg *config.Config) *Service {
 		LastActivity:     time.Now(),
 		TeamsWindowCount: 0,
 		FailureStreak:    0,
+		WriteTimeout:     cfg.GetWebSocketWriteTimeout(),
 	}
 
 	teamsMgr := newTeamsManager(cfg)
@@ -159,8 +157,19 @@ func (s *Service) MainLoop(ctx context.Context, loopTime time.Duration) {
 	ticker := time.NewTicker(loopTime)
 	defer ticker.Stop()
 
-	// Separate ticker for user activity (check every 500ms for responsive detection)
-	activityTicker := time.NewTicker(500 * time.Millisecond)
+	// Separate ticker for user activity, polled at a quarter of the input
+	// threshold (clamped 100ms–1s) instead of a fixed 500ms: fewer wakeups
+	// when the threshold is generous, still responsive when it is tight.
+	// This ticker also drives Teams activity (see below), which removes the
+	// old phase mismatch that stretched the effective interval up to 2×.
+	pollInterval := s.config.GetInputThreshold() / 4
+	if pollInterval < 100*time.Millisecond {
+		pollInterval = 100 * time.Millisecond
+	}
+	if pollInterval > time.Second {
+		pollInterval = time.Second
+	}
+	activityTicker := time.NewTicker(pollInterval)
 	defer activityTicker.Stop()
 
 	teamsMissingCount := 0
@@ -185,8 +194,13 @@ func (s *Service) MainLoop(ctx context.Context, loopTime time.Duration) {
 				slog.Error("Giving up after too many panic restarts")
 				return
 			}
-			// Attempt to restart the loop after a delay only in production
-			time.Sleep(panicRestartDelay)
+			// Attempt to restart the loop after a delay, but wake immediately
+			// on shutdown instead of sleeping through the full delay.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(panicRestartDelay):
+			}
 			if ctx.Err() == nil {
 				slog.Info("Attempting to restart main loop after panic")
 				// Register new goroutine before spawning
@@ -212,8 +226,17 @@ func (s *Service) MainLoop(ctx context.Context, loopTime time.Duration) {
 			if ctx.Err() != nil {
 				return
 			}
-			// Quick user activity check only
+			// Quick user activity check, then Teams activity if due. Driving
+			// this from the fast ticker (not the Interval ticker) means the
+			// schedule set by handleUserActivity/updateActivityState is
+			// honoured to within one poll interval.
 			s.handleUserActivity()
+			// Health check here (not on the coarse Interval ticker) so the
+			// 5-minute cadence holds even when Interval exceeds it.
+			s.handleHealthCheck(time.Now(), &lastHealthCheck)
+			if err := s.handleTeamsActivity(ctx, &teamsMissingCount); err != nil {
+				s.handleFailure(ctx, err, teamsMissingCount)
+			}
 		case <-ticker.C:
 			// Check context again before processing
 			if ctx.Err() != nil {
@@ -236,14 +259,8 @@ func (s *Service) MainLoop(ctx context.Context, loopTime time.Duration) {
 				slog.Debug("Teams activity ready")
 			}
 
-			// Periodic health check
-			now := time.Now()
-			s.handleHealthCheck(now, &lastHealthCheck)
-
-			// Handle Teams activity (user activity already checked by activityTicker)
-			if err := s.handleTeamsActivity(ctx, &teamsMissingCount); err != nil {
-				s.handleFailure(ctx, err, teamsMissingCount)
-			}
+			// (Health check and Teams activity are driven by the faster
+			// activity ticker above, not this coarse ticker.)
 		}
 	}
 }
@@ -301,16 +318,25 @@ func (s *Service) handleTeamsActivity(ctx context.Context, teamsMissingCount *in
 	if err := s.safeTeamsActivity(ctx); err != nil {
 		// Check if this is user input deferral (not an actual failure)
 		if !errors.Is(err, ErrUserInputActive) {
-			// This is an actual failure
+			// This is an actual failure. Schedule the next attempt one
+			// interval out: handleTeamsActivity now runs on the fast ticker,
+			// so without this it would retry on every poll.
 			*teamsMissingCount++
 			s.state.Mutex.Lock()
 			s.state.FailureStreak++
 			s.state.Mutex.Unlock()
+			s.activityCheckMutex.Lock()
+			s.nextTeamsActivity = time.Now().Add(time.Duration(s.config.Interval) * time.Second)
+			s.activityCheckMutex.Unlock()
 
 			return err
 		}
-		// User input detected during Teams activity - don't reset timer here
-		// Timer will be reset by handleUserActivity() on next iteration
+		// User input detected during Teams activity: retry shortly (the
+		// activity poll will keep pushing the deadline out while the user
+		// is active); don't count it as a failure.
+		s.activityCheckMutex.Lock()
+		s.nextTeamsActivity = time.Now().Add(time.Second)
+		s.activityCheckMutex.Unlock()
 	} else {
 		// Success - update activity tracking and advance next scheduled activity
 		activityTime := time.Now()
@@ -342,9 +368,10 @@ func (s *Service) handleTeamsActivity(ctx context.Context, teamsMissingCount *in
 
 func (s *Service) handleFailure(ctx context.Context, err error, teamsMissingCount int) {
 	if teamsMissingCount <= maxMissingLogs {
-		s.state.Mutex.Lock()
+		s.state.Mutex.RLock()
 		failureStreak := s.state.FailureStreak
-		s.state.Mutex.Unlock()
+		pid := s.state.PID
+		s.state.Mutex.RUnlock()
 
 		slog.Warn("⚠️Teams activity failed",
 			slog.String("error", err.Error()),
@@ -354,29 +381,44 @@ func (s *Service) handleFailure(ctx context.Context, err error, teamsMissingCoun
 			websocket.Broadcast(&websocket.Event{
 				Service: "teams-green",
 				Status:  "warning",
-				PID:     s.state.PID,
+				PID:     pid,
 				Message: err.Error(),
 			}, s.state)
 		}
 	}
 
-	// Implement exponential backoff for excessive failures, but respect context
+	// Exponential backoff for excessive failures (4s, 8s, 16s, ... capped at
+	// 60s), expressed as scheduling rather than sleeping: sleeping here used
+	// to block the poll loop (and thus user-activity detection) for the whole
+	// backoff. The fast ticker honours nextTeamsActivity, so we simply push
+	// the next attempt out — never earlier than the retry already scheduled
+	// by handleTeamsActivity.
+	if ctx.Err() != nil {
+		return
+	}
 	s.state.Mutex.RLock()
 	streak := s.state.FailureStreak
 	s.state.Mutex.RUnlock()
 	if streak > failureBackoffStart {
-		backoffDuration := time.Duration(min(streak*2, maxBackoffSeconds)) * time.Second
+		backoffDuration := failureBackoff(streak)
 		slog.Info("Applying failure backoff", slog.Duration("duration", backoffDuration))
 
-		// Use context-aware sleep
-		select {
-		case <-ctx.Done():
-			slog.Info("Main loop stopping during backoff")
-			return
-		case <-time.After(backoffDuration):
-			// Continue with backoff
+		s.activityCheckMutex.Lock()
+		if retryAt := time.Now().Add(backoffDuration); s.nextTeamsActivity.Before(retryAt) {
+			s.nextTeamsActivity = retryAt
 		}
+		s.activityCheckMutex.Unlock()
 	}
+}
+
+// failureBackoff returns the exponential backoff for a failure streak:
+// 4s, 8s, 16s, ... capped at maxBackoffSeconds. Pure function for testing.
+func failureBackoff(streak int) time.Duration {
+	if streak <= failureBackoffStart {
+		return 0
+	}
+	shift := min(streak-failureBackoffStart, 5)
+	return min(time.Duration(1<<shift)*2*time.Second, maxBackoffSeconds*time.Second)
 }
 
 func (s *Service) shouldSendTeamsActivity() bool {
@@ -394,14 +436,18 @@ func (s *Service) performHealthCheck() {
 
 	slog.Debug("Performing health check")
 
-	// Check memory usage (basic check)
-	var memStats runtime.MemStats
-	runtime.ReadMemStats(&memStats)
+	// Check memory usage via runtime/metrics: ReadMemStats stops the world,
+	// and a forced GC against live heap >100MB would not reclaim anything.
+	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(samples)
+	var allocBytes uint64
+	if len(samples) == 1 && samples[0].Value.Kind() == metrics.KindUint64 {
+		allocBytes = samples[0].Value.Uint64()
+	}
 
-	if memStats.Alloc > memoryThreshold { // 100MB threshold
+	if allocBytes > memoryThreshold { // 100MB threshold
 		slog.Warn("High memory usage detected",
-			slog.Uint64("alloc_mb", memStats.Alloc/1024/1024))
-		runtime.GC() // Force garbage collection
+			slog.Uint64("alloc_mb", allocBytes/1024/1024))
 	}
 
 	// Check goroutine count
@@ -417,7 +463,7 @@ func (s *Service) performHealthCheck() {
 		s.state.Mutex.RUnlock()
 
 		slog.Debug("Health check completed",
-			slog.Uint64("memory_mb", memStats.Alloc/1024/1024),
+			slog.Uint64("memory_mb", allocBytes/1024/1024),
 			slog.Int("goroutines", goroutineCount),
 			slog.Int("websocket_clients", clientCount))
 	}
@@ -429,28 +475,77 @@ func (s *Service) Run() error {
 	defer cancel()
 
 	// Start WebSocket server if enabled
+	var wsServer *websocket.Server
 	if s.config.WebSocket {
-		server := websocket.NewServer(s.config.Port, s.state, s.config)
-		if err := server.Start(); err != nil {
+		wsServer = websocket.NewServer(s.config.Port, s.state, s.config)
+		if err := wsServer.Start(); err != nil {
 			return fmt.Errorf("failed to start WebSocket server: %w", err)
 		}
 
 		// Graceful server shutdown
 		go func() {
 			<-ctx.Done()
-			server.Stop()
+			wsServer.Stop()
 		}()
 	}
 
+	// Claim the pidfile: this is both the single-instance guard for
+	// foreground/direct `run` invocations and the readiness signal the
+	// background launcher waits for.
+	if err := claimPidFile(s.config, os.Getpid()); err != nil {
+		return fmt.Errorf("failed to claim PID file: %w", err)
+	}
+	defer removePidFileIfOwned(s.config, os.Getpid())
+
+	// Watcher goroutine: `stop` removes the pidfile to request graceful
+	// shutdown (no TerminateProcess needed in the common path), and an
+	// unexpected WebSocket Serve failure also shuts the service down rather
+	// than leaving a core loop running with a dead server.
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if wsServer != nil {
+					if err := wsServer.ServeError(); err != nil {
+						slog.Error("WebSocket server failed, shutting down", slog.String("error", err.Error()))
+						cancel()
+						return
+					}
+				}
+				if info, err := readPidFile(s.config.PidFile()); err != nil || info.pid != os.Getpid() {
+					slog.Info("PID file removed or replaced, shutting down")
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
 	s.SetState("running", s.config.WebSocket)
 
-	// Start main loop
-	go s.MainLoop(ctx, time.Duration(s.config.Interval)*time.Second)
+	// Start main loop. Pre-register with the WaitGroup before spawning:
+	// MainLoop also Adds/Dones itself (so direct callers in tests are safe),
+	// and this pre-Add guarantees Wait() below cannot return before the
+	// goroutine has even been scheduled.
+	s.mainLoopWG.Add(1)
+	go func() {
+		defer s.mainLoopWG.Done()
+		s.MainLoop(ctx, time.Duration(s.config.Interval)*time.Second)
+	}()
 
-	// Wait for shutdown signal
+	// Wait for shutdown: OS signal, or the pidfile watcher cancelling ctx.
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
-	<-sigs
+	select {
+	case <-sigs:
+		signal.Stop(sigs)
+	case <-ctx.Done():
+		signal.Stop(sigs)
+	}
 
 	slog.Info("Shutting down service")
 	cancel()
@@ -461,7 +556,5 @@ func (s *Service) Run() error {
 
 	// Properly close log files
 	config.CloseLogFile()
-
-	time.Sleep(shutdownSleep)
 	return nil
 }

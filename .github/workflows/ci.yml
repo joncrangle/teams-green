@@ -45,3 +45,19 @@ jobs:
           cache: false
       - name: Run tests
         run: go test -v ./...
+
+  race:
+    name: test (race)
+    runs-on: windows-latest
+    steps:
+      - name: Configure git line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Run tests with race detector
+        run: go test -race ./...

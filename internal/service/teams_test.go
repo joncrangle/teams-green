@@ -2,9 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/joncrangle/teams-green/internal/config"
 	"github.com/joncrangle/teams-green/internal/websocket"
@@ -22,7 +26,7 @@ func TestEnumWindowsProcValidation(t *testing.T) {
 		{
 			name:        "zero hwnd should return early",
 			hwnd:        0,
-			ctx:         &WindowEnumContext{windows: &[]WindowInfo{}, teamsExecutables: []string{"teams.exe"}},
+			ctx:         &WindowEnumContext{candidates: &[]windowCandidate{}, teamsExecutables: []string{"teams.exe"}},
 			want:        1,
 			description: "Function should validate hwnd parameter and return 1 for zero hwnd",
 		},
@@ -36,21 +40,21 @@ func TestEnumWindowsProcValidation(t *testing.T) {
 		{
 			name:        "nil windows should return early",
 			hwnd:        syscall.Handle(12345),
-			ctx:         &WindowEnumContext{windows: nil, teamsExecutables: []string{"teams.exe"}},
+			ctx:         &WindowEnumContext{candidates: nil, teamsExecutables: []string{"teams.exe"}},
 			want:        1,
 			description: "Function should handle nil windows list and return 1",
 		},
 		{
 			name:        "nil teamsExecutables should return early",
 			hwnd:        syscall.Handle(12345),
-			ctx:         &WindowEnumContext{windows: &[]WindowInfo{}, teamsExecutables: nil},
+			ctx:         &WindowEnumContext{candidates: &[]windowCandidate{}, teamsExecutables: nil},
 			want:        1,
 			description: "Function should handle nil teamsExecutables and return 1",
 		},
 		{
 			name:        "valid context with non-Teams window should proceed",
 			hwnd:        syscall.Handle(12345),
-			ctx:         &WindowEnumContext{windows: &[]WindowInfo{}, teamsExecutables: []string{"notepad.exe"}},
+			ctx:         &WindowEnumContext{candidates: &[]windowCandidate{}, teamsExecutables: []string{"notepad.exe"}},
 			want:        1,
 			description: "Function should process valid context and return 1 for non-Teams window",
 		},
@@ -69,15 +73,7 @@ func TestEnumWindowsProcValidation(t *testing.T) {
 }
 
 func TestTeamsManagerFindTeamsWindows(t *testing.T) {
-	var windows []WindowInfo
-	enumContext := &WindowEnumContext{
-		windows:          &windows,
-		teamsExecutables: teamsExecutables,
-	}
-
-	tm := &TeamsManager{
-		enumContext: enumContext,
-	}
+	tm := &TeamsManager{}
 
 	result := tm.FindTeamsWindows()
 
@@ -125,11 +121,33 @@ func TestTeamsManagerIsUserInputActive(t *testing.T) {
 // TestActivityModeGlobal ensures global mode path returns quickly
 func TestActivityModeGlobal(t *testing.T) {
 	t.Helper()
-	cfg := &config.Config{ActivityMode: "global"}
+	// 1ms input threshold: real input events on the dev machine would
+	// otherwise make this test flake via the ErrUserInputActive early return.
+	cfg := &config.Config{ActivityMode: "global", InputThresholdMs: 1}
 	tm := newTeamsManager(cfg)
 	ctx := context.Background()
-	state := &websocket.ServiceState{}
-	_ = tm.SendKeysToTeams(ctx, state) // We don't assert success due to environment constraints
+	state := &websocket.ServiceState{TeamsWindowCount: 99}
+
+	err := tm.SendKeysToTeams(ctx, state)
+	if errors.Is(err, ErrUserInputActive) {
+		t.Log("user input active during test, skipping global-mode assertions")
+		return
+	}
+	// Environment-dependent: with no Teams window (CI) it must report
+	// not-found and reset the count to 0; with Teams present it may succeed
+	// and must report the real (>0, not the preset 99) count.
+	if err == nil {
+		if state.TeamsWindowCount == 99 || state.TeamsWindowCount == 0 {
+			t.Errorf("global mode with Teams present: window count = %d, want real count", state.TeamsWindowCount)
+		}
+	} else {
+		if !strings.Contains(err.Error(), "no Teams windows found") {
+			t.Errorf("global mode without Teams: err = %v, want not-found", err)
+		}
+		if state.TeamsWindowCount != 0 {
+			t.Errorf("global mode without Teams: window count = %d, want 0", state.TeamsWindowCount)
+		}
+	}
 }
 
 func TestTeamsManagerHandleTeamsNotFound(t *testing.T) {
@@ -363,5 +381,91 @@ func TestFindTeamsWindowsCaching(t *testing.T) {
 	if len(firstResult) != len(secondResult) {
 		t.Logf("Note: Window count changed between calls: first=%d, second=%d (may indicate windows opened/closed)",
 			len(firstResult), len(secondResult))
+	}
+}
+
+// TestGetCachedWindowsEmptyResultIsAHit: an unexpired empty cache entry must
+// be returned as a non-nil empty slice (negative caching), not nil — nil
+// forced a full desktop enumeration on every attempt while Teams was closed.
+func TestGetCachedWindowsEmptyResultIsAHit(t *testing.T) {
+	tm := newTeamsManager(&config.Config{})
+	mockTime := time.Now()
+	tm.now = func() time.Time { return mockTime }
+	tm.cacheTTL = time.Minute
+
+	tm.updateWindowCache([]win.HWND{})
+	got := tm.getCachedWindows()
+	if got == nil {
+		t.Fatal("unexpired empty cache returned nil, want non-nil empty slice (cache hit)")
+	}
+	if len(got) != 0 {
+		t.Errorf("unexpired empty cache returned %d handles, want 0", len(got))
+	}
+
+	// After expiry it must be a miss again.
+	mockTime = mockTime.Add(2 * time.Minute)
+	if got := tm.getCachedWindows(); got != nil {
+		t.Errorf("expired empty cache returned %v, want nil (cache miss)", got)
+	}
+}
+
+// TestEnumerateTeamsWindowsConcurrent: concurrent enumeration must be race-free (exercises enumWindowsMu).
+func TestEnumerateTeamsWindowsConcurrent(t *testing.T) {
+	var wg sync.WaitGroup
+	results := make(chan []win.HWND, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- EnumerateTeamsWindows()
+		}()
+	}
+	wg.Wait()
+	close(results)
+	for r := range results {
+		if r == nil {
+			t.Error("concurrent EnumerateTeamsWindows returned nil slice")
+		}
+	}
+}
+
+// TestProcessSingleWindowSuppressedSendsNoKey: when focus attempts are
+// suppressed for a window, no keystroke may be sent (it would land in the
+// user's foreground app, not Teams).
+func TestProcessSingleWindowSuppressedSendsNoKey(t *testing.T) {
+	fg, _, _ := procGetForegroundWindow.Call()
+	if fg == 0 {
+		t.Skip("no foreground window in this environment")
+	}
+	hWnd := win.HWND(fg)
+	var fgPID uint32
+	_, _, _ = procGetWindowThreadProcessID.Call(fg, uintptr(unsafe.Pointer(&fgPID)))
+	if fgPID == 0 {
+		t.Skip("could not determine foreground PID")
+	}
+	if !(&TeamsManager{}).isWindowValid(hWnd) {
+		t.Skip("foreground window not valid/visible in this environment")
+	}
+
+	tm := newTeamsManager(&config.Config{})
+	sends := 0
+	tm.keySender = func() error { sends++; return nil }
+	tm.mu.Lock()
+	tm.focusFailures[hWnd] = focusFailInfo{
+		lastFail:          time.Now(),
+		lastForegroundPID: fgPID,
+		failCount:         focusFailureThreshold,
+	}
+	tm.mu.Unlock()
+
+	ok, err := tm.processSingleTeamsWindow(hWnd, 0, 0)
+	if err != nil {
+		t.Fatalf("processSingleTeamsWindow err = %v, want nil", err)
+	}
+	if ok {
+		t.Error("suppressed window reported success")
+	}
+	if sends != 0 {
+		t.Errorf("keySender called %d times for suppressed window, want 0", sends)
 	}
 }

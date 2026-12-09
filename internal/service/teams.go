@@ -36,9 +36,6 @@ var (
 	procGetCurrentThreadID       = kernel32.NewProc("GetCurrentThreadId")
 	procGetWindowLong            = user32.NewProc("GetWindowLongW")
 	procSetWindowPos             = user32.NewProc("SetWindowPos")
-	procGetWindowText            = user32.NewProc("GetWindowTextW")
-	procGetWindowTextLength      = user32.NewProc("GetWindowTextLengthW")
-	procGetClassName             = user32.NewProc("GetClassNameW")
 	procIsWindow                 = user32.NewProc("IsWindow")
 )
 
@@ -64,20 +61,55 @@ var (
 
 // enumWindowsCtx holds context for EnumWindows callback.
 // Set before EnumWindows call, cleared immediately after.
-// Safe because EnumWindows is not called recursively.
-var enumWindowsCtx *WindowEnumContext
+// Guarded by enumWindowsMu: enumeration is not reentrant (the callback needs
+// somewhere to put results), and concurrent callers must queue, not corrupt
+// each other's candidate lists.
+var (
+	enumWindowsCtx      *WindowEnumContext
+	enumWindowsMu       sync.Mutex
+	enumWindowsCallback = syscall.NewCallback(enumWindowsProc)
+)
 
-// WindowInfo represents information about a window
-type WindowInfo struct {
-	HWND       win.HWND
-	Title      string
-	ClassName  string
-	ProcessID  uint32
-	Executable string
+// browserExecutables are processes known to host PIP (picture-in-picture) windows.
+var browserExecutables = map[string]bool{
+	"zen.exe": true, "firefox.exe": true, "chrome.exe": true, "msedge.exe": true,
+	"brave.exe": true, "opera.exe": true, "vivaldi.exe": true, "waterfox.exe": true,
+}
+
+// exeBaseForPID returns the lowercase executable base name for a process ID,
+// or "" if it cannot be determined. Single implementation of the
+// OpenProcess/QueryFullProcessImageName dance used by enumeration, Teams/PIP
+// detection, and foreground logging.
+func exeBaseForPID(pid uint32) string {
+	if pid == 0 {
+		return ""
+	}
+	hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil || hProcess == 0 {
+		return ""
+	}
+	defer func() { _ = windows.CloseHandle(hProcess) }()
+	var exeName [windows.MAX_PATH]uint16
+	size := uint32(len(exeName))
+	if err := windows.QueryFullProcessImageName(hProcess, 0, &exeName[0], &size); err != nil {
+		return ""
+	}
+	exePath := windows.UTF16ToString(exeName[:size])
+	if lastSlash := strings.LastIndexByte(exePath, '\\'); lastSlash != -1 {
+		return strings.ToLower(exePath[lastSlash+1:])
+	}
+	return strings.ToLower(exePath)
+}
+
+// windowCandidate is a visible window collected by the EnumWindows callback,
+// before its owning executable is resolved (deduped by PID afterwards).
+type windowCandidate struct {
+	HWND      win.HWND
+	ProcessID uint32
 }
 
 type WindowEnumContext struct {
-	windows          *[]WindowInfo
+	candidates       *[]windowCandidate
 	teamsExecutables []string
 }
 
@@ -94,12 +126,12 @@ type windowCacheWithAtomics struct {
 
 // TeamsManager manages interactions with Teams windows
 type TeamsManager struct {
-	now         func() time.Time
-	config      config.ConfigProvider
-	enumContext *WindowEnumContext
-	retryState  struct {
-		FailureCount int
-	}
+	now    func() time.Time
+	config config.ConfigProvider
+	// inputDetector is created lazily once and reused (was allocated per call).
+	inputDetector InputDetector
+	// keySender, when set, replaces the real SendInput call (test seam).
+	keySender          func() error
 	mu                 sync.Mutex
 	focusFailures      map[win.HWND]focusFailInfo
 	lastEscalation     map[win.HWND]time.Time
@@ -115,7 +147,10 @@ const (
 	maxFocusFailureCountCap      = 1000
 	foregroundVerificationChecks = 3
 	escalationCooldownDefault    = 3 * time.Minute
-	windowCacheTTLDefault        = 30 * time.Second
+	// TTL must exceed the default activity interval (150s) or the cache can
+	// never hit in normal operation. Cached handles are still re-validated
+	// (existence + owning exe) on every use, so a longer TTL is safe.
+	windowCacheTTLDefault = 4 * time.Minute
 
 	// Focus escalation timing delays (milliseconds)
 	focusRetryDelay       = 150 * time.Millisecond
@@ -134,6 +169,26 @@ type focusFailInfo struct {
 	failCount         int
 }
 
+// pruneFocusStateLocked drops expired focus-failure and escalation entries.
+// Caller must hold tm.mu. Without this both maps grow by one entry per
+// distinct HWND ever seen, forever.
+func (tm *TeamsManager) pruneFocusStateLocked(now time.Time) {
+	for hWnd, info := range tm.focusFailures {
+		if now.Sub(info.lastFail) > focusFailureRecordExpiry {
+			delete(tm.focusFailures, hWnd)
+		}
+	}
+	cd := tm.escalationCooldown
+	if cd == 0 {
+		cd = escalationCooldownDefault
+	}
+	for hWnd, last := range tm.lastEscalation {
+		if now.Sub(last) > cd {
+			delete(tm.lastEscalation, hWnd)
+		}
+	}
+}
+
 // recordFocusFailure updates failure tracking for a window focus attempt.
 func (tm *TeamsManager) recordFocusFailure(hWnd win.HWND, foregroundPID uint32) {
 	tm.mu.Lock()
@@ -141,6 +196,9 @@ func (tm *TeamsManager) recordFocusFailure(hWnd win.HWND, foregroundPID uint32) 
 
 	if tm.focusFailures == nil {
 		return
+	}
+	if tm.now != nil {
+		tm.pruneFocusStateLocked(tm.now())
 	}
 	info := tm.focusFailures[hWnd]
 	// Reset streak if different foreground PID (context changed)
@@ -224,11 +282,11 @@ func enumWindowsProc(hwnd syscall.Handle, _ uintptr) uintptr {
 		return 1
 	}
 
-	if ctx.windows == nil || ctx.teamsExecutables == nil {
+	if ctx.candidates == nil || ctx.teamsExecutables == nil {
 		return 1
 	}
 
-	windowList := ctx.windows
+	candidates := ctx.candidates
 
 	// Skip invisible windows
 	ret, _, _ := procIsWindowVisible.Call(uintptr(hwnd))
@@ -244,71 +302,14 @@ func enumWindowsProc(hwnd syscall.Handle, _ uintptr) uintptr {
 		return 1
 	}
 
-	hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil || hProcess == 0 {
-		return 1
-	}
-
-	// Ensure handle is always closed, even if function returns early
-	defer func() {
-		if closeErr := windows.CloseHandle(hProcess); closeErr != nil {
-			slog.Debug("Failed to close process handle",
-				slog.String("error", closeErr.Error()),
-				slog.Uint64("pid", uint64(pid)),
-				slog.Uint64("handle", uint64(uintptr(hProcess))))
-		}
-	}()
-
-	var exeName [windows.MAX_PATH]uint16
-	size := uint32(len(exeName))
-	if err := windows.QueryFullProcessImageName(hProcess, 0, &exeName[0], &size); err != nil {
-		slog.Debug("Failed to get process image name",
-			slog.Uint64("pid", uint64(pid)),
-			slog.String("error", err.Error()))
-		return 1
-	}
-
-	// Convert to string only once and extract base name efficiently
-	exePath := windows.UTF16ToString(exeName[:size])
-	lastSlash := strings.LastIndexByte(exePath, '\\')
-	var exeBase string
-	if lastSlash != -1 {
-		exeBase = strings.ToLower(exePath[lastSlash+1:])
-	} else {
-		exeBase = strings.ToLower(exePath)
-	}
-
-	// Check if this is a Teams executable using context's list
-	if slices.Contains(ctx.teamsExecutables, exeBase) {
-		// Get window title
-		titleLength, _, _ := procGetWindowTextLength.Call(uintptr(hwnd))
-		title := ""
-		if titleLength > 0 {
-			titleBuf := make([]uint16, titleLength+1)
-			ret, _, _ := procGetWindowText.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&titleBuf[0])), uintptr(len(titleBuf)))
-			if ret > 0 {
-				title = windows.UTF16ToString(titleBuf)
-			}
-		}
-
-		// Get window class name
-		classNameBuf := make([]uint16, 256)
-		ret, _, _ := procGetClassName.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&classNameBuf[0])), uintptr(len(classNameBuf)))
-		className := ""
-		if ret > 0 {
-			className = windows.UTF16ToString(classNameBuf)
-		}
-
-		windowInfo := WindowInfo{
-			HWND:       win.HWND(hwnd),
-			Title:      title,
-			ClassName:  className,
-			ProcessID:  pid,
-			Executable: exeBase,
-		}
-
-		*windowList = append(*windowList, windowInfo)
-	}
+	// Record a candidate only. Resolving the executable per-window (the old
+	// behaviour) opens a process handle for every visible window on the
+	// desktop; EnumerateTeamsWindows resolves each *distinct PID* once after
+	// enumeration instead.
+	*candidates = append(*candidates, windowCandidate{
+		HWND:      win.HWND(hwnd),
+		ProcessID: pid,
+	})
 
 	return 1
 }
@@ -353,37 +354,17 @@ func (tm *TeamsManager) isTeamsWindow(hWnd win.HWND) bool {
 		return false
 	}
 
-	hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil || hProcess == 0 {
-		return false
-	}
-	defer func() {
-		_ = windows.CloseHandle(hProcess)
-	}()
-
-	var exeName [windows.MAX_PATH]uint16
-	size := uint32(len(exeName))
-	if err := windows.QueryFullProcessImageName(hProcess, 0, &exeName[0], &size); err != nil {
-		return false
-	}
-
-	exePath := windows.UTF16ToString(exeName[:size])
-	lastSlash := strings.LastIndexByte(exePath, '\\')
-	var exeBase string
-	if lastSlash != -1 {
-		exeBase = strings.ToLower(exePath[lastSlash+1:])
-	} else {
-		exeBase = strings.ToLower(exePath)
-	}
-
-	return slices.Contains(teamsExecutables, exeBase)
+	return slices.Contains(teamsExecutables, exeBaseForPID(pid))
 }
 
-// validateCachedWindows filters out invalid window handles from cache
+// validateCachedWindows filters out invalid window handles from cache.
+// A handle is only valid if it still exists, is visible, AND still belongs
+// to a Teams process — Windows recycles HWNDs, so existence alone could
+// otherwise send focus/F15 to an unrelated window.
 func (tm *TeamsManager) validateCachedWindows(cached []win.HWND) []win.HWND {
 	valid := make([]win.HWND, 0, len(cached))
 	for _, hWnd := range cached {
-		if tm.isWindowValid(hWnd) {
+		if tm.isWindowValid(hWnd) && tm.isTeamsWindow(hWnd) {
 			valid = append(valid, hWnd)
 		} else {
 			slog.Debug("Removing invalid window from cache",
@@ -457,7 +438,11 @@ func (tm *TeamsManager) getCachedWindows() []win.HWND {
 	cached := snap.handles
 
 	if len(cached) == 0 {
-		return nil
+		// Negative cache: an unexpired empty result is a valid answer.
+		// Returning nil here forced a full desktop enumeration on every
+		// attempt while Teams was closed.
+		slog.Debug("Using cached empty window result")
+		return []win.HWND{}
 	}
 
 	validated := tm.validateCachedWindows(cached)
@@ -487,33 +472,37 @@ func (tm *TeamsManager) getCachedWindows() []win.HWND {
 
 // EnumerateTeamsWindows performs the actual window enumeration for Teams.
 func EnumerateTeamsWindows() []win.HWND {
-	var windowList []WindowInfo
+	// Serialise callers: the callback writes through the package-level ctx.
+	enumWindowsMu.Lock()
+	defer enumWindowsMu.Unlock()
+
+	var candidates []windowCandidate
 	enumWindowsCtx = &WindowEnumContext{
-		windows:          &windowList,
+		candidates:       &candidates,
 		teamsExecutables: teamsExecutables,
 	}
+	defer func() { enumWindowsCtx = nil }()
 
-	ret, _, err := procEnumWindows.Call(
-		syscall.NewCallback(enumWindowsProc),
-		0,
-	)
-
-	enumWindowsCtx = nil
-
+	ret, _, err := procEnumWindows.Call(enumWindowsCallback, 0)
 	if ret == 0 {
 		slog.Debug("EnumWindows failed", slog.String("error", err.Error()))
 		return make([]win.HWND, 0)
 	}
 
-	var hwnds []win.HWND
-	for _, window := range windowList {
-		hwnds = append(hwnds, window.HWND)
+	// Resolve each distinct PID's executable once (many windows share a PID,
+	// e.g. browsers/Explorer), then keep only Teams-owned windows.
+	exeByPID := make(map[uint32]string, len(candidates))
+	hwnds := make([]win.HWND, 0)
+	for _, cand := range candidates {
+		exeBase, ok := exeByPID[cand.ProcessID]
+		if !ok {
+			exeBase = exeBaseForPID(cand.ProcessID)
+			exeByPID[cand.ProcessID] = exeBase
+		}
+		if exeBase != "" && slices.Contains(teamsExecutables, exeBase) {
+			hwnds = append(hwnds, cand.HWND)
+		}
 	}
-
-	if hwnds == nil {
-		hwnds = make([]win.HWND, 0)
-	}
-
 	return hwnds
 }
 
@@ -811,6 +800,7 @@ func (tm *TeamsManager) enhancedAttachFocus(hWnd win.HWND) error {
 					now = tm.now()
 				}
 				tm.mu.Lock()
+				tm.pruneFocusStateLocked(now)
 				tm.lastEscalation[hWnd] = now
 				tm.mu.Unlock()
 			}
@@ -830,119 +820,6 @@ func (tm *TeamsManager) enhancedAttachFocus(hWnd win.HWND) error {
 	return fmt.Errorf("enhanced focus attempts failed")
 }
 
-func (tm *TeamsManager) setWindowFocus(hWnd win.HWND) error {
-	if !tm.isWindowValid(hWnd) {
-		return fmt.Errorf("window is no longer valid")
-	}
-
-	const (
-		maxRetries = 3
-		retryDelay = 100 * time.Millisecond
-	)
-
-	// First, check if window already has focus
-	currentFocus, _, _ := procGetForegroundWindow.Call()
-	if currentFocus == uintptr(hWnd) {
-		return nil
-	}
-
-	// Get thread IDs for AttachThreadInput fallback
-	var targetPID uint32
-	targetThreadID, _, _ := procGetWindowThreadProcessID.Call(uintptr(hWnd), uintptr(unsafe.Pointer(&targetPID)))
-	currentThreadID, _, _ := procGetCurrentThreadID.Call()
-
-	for attempt := range maxRetries {
-		// Allow the target process to set foreground window
-		allowRet, _, _ := procAllowSetForegroundWindow.Call(uintptr(targetPID))
-		if allowRet == 0 {
-			slog.Debug("AllowSetForegroundWindow failed (expected on restricted systems)",
-				slog.Uint64("pid", uint64(targetPID)))
-		}
-
-		// Stealth mode: skip BringWindowToTop to avoid flashing
-		// Try normal SetForegroundWindow first
-		_, _, _ = procSetForegroundWindow.Call(uintptr(hWnd))
-
-		// Give Windows more time to process the focus change for Electron apps
-		time.Sleep(tripleAttachSleep)
-
-		// Check multiple times with short intervals to catch delayed focus changes
-		for i := range foregroundVerificationChecks {
-			focusedWindow, _, _ := procGetForegroundWindow.Call()
-			if focusedWindow == uintptr(hWnd) {
-				slog.Debug("Focus set successfully with SetForegroundWindow",
-					slog.Uint64("hwnd", uint64(uintptr(hWnd))),
-					slog.Int("attempt", attempt+1),
-					slog.Int("verify_attempt", i+1))
-				return nil
-			}
-			if i < 2 { // Don't sleep on the last check
-				time.Sleep(25 * time.Millisecond)
-			}
-		}
-
-		// If direct approach failed, try AttachThreadInput as fallback
-		if targetThreadID != currentThreadID {
-			// Attach our thread input to the target window's thread
-			attachRet, _, _ := procAttachThreadInput.Call(currentThreadID, targetThreadID, 1)
-			if attachRet != 0 {
-				// Now try to set focus with attached threads
-				attachSetRet, _, _ := procSetForegroundWindow.Call(uintptr(hWnd))
-
-				// Always detach threads, even if focus setting failed
-				detachRet, _, _ := procAttachThreadInput.Call(currentThreadID, targetThreadID, 0)
-				if detachRet == 0 {
-					slog.Debug("Failed to detach thread input",
-						slog.Uint64("current_thread", uint64(currentThreadID)),
-						slog.Uint64("target_thread", uint64(targetThreadID)))
-				}
-
-				if attachSetRet != 0 {
-					// Verify focus was set with longer delay and multiple checks
-					time.Sleep(75 * time.Millisecond)
-					for i := range foregroundVerificationChecks {
-						focusedWindow, _, _ := procGetForegroundWindow.Call()
-						if focusedWindow == uintptr(hWnd) {
-							slog.Debug("Focus set successfully with AttachThreadInput",
-								slog.Uint64("hwnd", uint64(uintptr(hWnd))),
-								slog.Int("attempt", attempt+1),
-								slog.Int("verify_attempt", i+1))
-							return nil
-						}
-						if i < 2 { // Don't sleep on the last check
-							time.Sleep(25 * time.Millisecond)
-						}
-					}
-				}
-			} else {
-				slog.Debug("Failed to attach thread input",
-					slog.Uint64("current_thread", uint64(currentThreadID)),
-					slog.Uint64("target_thread", uint64(targetThreadID)))
-			}
-		}
-
-		// Log failure details for debugging, but only if not last attempt
-		if attempt < maxRetries-1 {
-			currentFocusWindow, _, _ := procGetForegroundWindow.Call()
-			slog.Debug("Focus attempt failed, retrying",
-				slog.Uint64("hwnd", uint64(uintptr(hWnd))),
-				slog.Uint64("current_focus", uint64(currentFocusWindow)),
-				slog.Int("attempt", attempt+1))
-			time.Sleep(focusRetryDelay)
-		}
-	}
-
-	// Final attempt: sometimes focus works on the last try even if API calls fail
-	finalFocus, _, _ := procGetForegroundWindow.Call()
-	if finalFocus == uintptr(hWnd) {
-		slog.Debug("Focus was set despite API failures",
-			slog.Uint64("hwnd", uint64(uintptr(hWnd))))
-		return nil
-	}
-
-	return fmt.Errorf("failed to set focus after %d attempts", maxRetries)
-}
-
 func (tm *TeamsManager) isPIPWindow(hWnd win.HWND) bool {
 	// Add safety check for invalid window handle
 	if hWnd == 0 {
@@ -956,42 +833,12 @@ func (tm *TeamsManager) isPIPWindow(hWnd win.HWND) bool {
 		return false
 	}
 
-	hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil || hProcess == 0 {
-		return false
-	}
-	defer func() {
-		_ = windows.CloseHandle(hProcess)
-	}()
-
-	var exeName [windows.MAX_PATH]uint16
-	size := uint32(len(exeName))
-	if err := windows.QueryFullProcessImageName(hProcess, 0, &exeName[0], &size); err != nil {
+	exeBase := exeBaseForPID(pid)
+	if exeBase == "" {
 		return false
 	}
 
-	exePath := windows.UTF16ToString(exeName[:size])
-	lastSlash := strings.LastIndexByte(exePath, '\\')
-	var exeBase string
-	if lastSlash != -1 {
-		exeBase = strings.ToLower(exePath[lastSlash+1:])
-	} else {
-		exeBase = strings.ToLower(exePath)
-	}
-
-	// Known browser executables that can have PIP windows
-	browserExecutables := []string{
-		"zen.exe",
-		"firefox.exe",
-		"chrome.exe",
-		"msedge.exe",
-		"brave.exe",
-		"opera.exe",
-		"vivaldi.exe",
-		"waterfox.exe",
-	}
-
-	isBrowser := slices.Contains(browserExecutables, exeBase)
+	isBrowser := browserExecutables[exeBase]
 
 	const (
 		gwlExstyle     = uintptr(0xFFFFFFEC) // -20 as unsigned
@@ -1095,8 +942,16 @@ func (tm *TeamsManager) shouldRestoreFocus(hWnd win.HWND) bool {
 
 // sendKeystrokes sends the virtual key to Teams.
 func (tm *TeamsManager) sendKeystrokes() error {
+	if tm.keySender != nil {
+		return tm.keySender()
+	}
 	const vkF15 = 0x7E
 	return sendVirtualKey(uint16(vkF15))
+}
+
+// isUserInputActive reports recent user input via the shared detector, if any.
+func (tm *TeamsManager) isUserInputActive() bool {
+	return tm.inputDetector != nil && tm.inputDetector.IsUserInputActive()
 }
 
 // activateTeamsWindow attempts to focus/activate a Teams window.
@@ -1120,8 +975,11 @@ func (tm *TeamsManager) activateTeamsWindow(hWnd win.HWND, wasMinimized bool, re
 		return tm.setWindowFocusFromPIP(hWnd)
 	}
 
-	// First a quick standard attempt (single try) to minimize flashing
-	_ = tm.setWindowFocus(hWnd)
+	// One quick direct attempt first (single try) to minimize flashing. The
+	// old code ran setWindowFocus's full 3-retry loop here and *then* the full
+	// enhancedAttachFocus escalation on top of it — seconds of redundant work.
+	_, _, _ = procSetForegroundWindow.Call(uintptr(hWnd))
+	time.Sleep(75 * time.Millisecond)
 	verify, _, _ := procGetForegroundWindow.Call()
 	if verify != uintptr(hWnd) {
 		// Escalate using enhancedAttachFocus
@@ -1130,9 +988,22 @@ func (tm *TeamsManager) activateTeamsWindow(hWnd win.HWND, wasMinimized bool, re
 	return nil
 }
 
-// restoreOriginalState restores focus to the original active window before the keys were sent.
-func (tm *TeamsManager) restoreOriginalState(currentWindow uintptr, keyProcessDelay time.Duration) {
+// restoreOriginalState restores focus to the original active window before
+// the keys were sent — but only if the window we activated is *still* the
+// foreground window. If the user has clicked elsewhere in the meantime,
+// yanking focus back would steal it from them.
+func (tm *TeamsManager) restoreOriginalState(currentWindow, activatedWindow uintptr, keyProcessDelay time.Duration) {
 	time.Sleep(keyProcessDelay)
+
+	if activatedWindow == 0 {
+		return
+	}
+	if fg, _, _ := procGetForegroundWindow.Call(); fg != activatedWindow {
+		slog.Debug("Skipping focus restoration: user focus moved elsewhere",
+			slog.Uint64("foreground", uint64(fg)),
+			slog.Uint64("activated", uint64(activatedWindow)))
+		return
+	}
 
 	if currentWindow != 0 && tm.shouldRestoreFocus(win.HWND(currentWindow)) {
 		ret, _, callErr := procSetForegroundWindow.Call(currentWindow)
@@ -1176,10 +1047,9 @@ func (tm *TeamsManager) processSingleTeamsWindow(hWnd win.HWND, focusDelay, rest
 			slog.Uint64("hwnd", uint64(uintptr(hWnd))),
 			slog.Uint64("current_focus", uint64(currentFocus)),
 			slog.Int("failure_streak", failCount))
-		if err := tm.sendKeystrokes(); err != nil {
-			return false, err
-		}
-		return true, nil
+		// Do NOT send F15 here: Teams is not focused, so the key would go to
+		// the user's foreground app instead.
+		return false, nil
 	}
 
 	if currentFocus == uintptr(hWnd) {
@@ -1197,25 +1067,19 @@ func (tm *TeamsManager) processSingleTeamsWindow(hWnd win.HWND, focusDelay, rest
 	var sendErr error
 
 	if focusErr != nil {
+		// Teams never got focus: sending F15 now would deliver it to the
+		// user's foreground app. Report failure instead of a false success.
 		if errors.Is(focusErr, errStage3Skipped) {
-			sendErr = tm.sendKeystrokes()
-			if sendErr == nil {
-				slog.Debug("Sent F15 after non-escalated focus attempt",
-					slog.Uint64("hwnd", uint64(uintptr(hWnd))),
-					slog.String("escalation", "skipped"))
-			}
+			sendErr = fmt.Errorf("focus escalation skipped: %w", errStage3Skipped)
 		} else {
 			tm.recordFocusFailure(hWnd, fgPID)
-			if restoreDelay > 0 {
-				time.Sleep(restoreDelay)
-			}
-			sendErr = tm.sendKeystrokes()
+			sendErr = focusErr
 		}
 	} else {
 		verifyFocus, _, _ := procGetForegroundWindow.Call()
 		if verifyFocus != uintptr(hWnd) {
 			tm.recordFocusFailure(hWnd, fgPID)
-			sendErr = tm.sendKeystrokes()
+			sendErr = fmt.Errorf("focus verification failed after activation")
 		} else {
 			tm.resetFocusFailure(hWnd)
 			time.Sleep(focusDelay)
@@ -1223,11 +1087,23 @@ func (tm *TeamsManager) processSingleTeamsWindow(hWnd win.HWND, focusDelay, rest
 		}
 	}
 
-	if wasMinimized && tm.isWindowValid(hWnd) {
+	// Re-minimize only if the user hasn't started actively using things:
+	// don't minimize a Teams window they may have just begun interacting with.
+	if wasMinimized && tm.isWindowValid(hWnd) && !tm.isUserInputActive() {
 		_, _, _ = procShowWindow.Call(uintptr(hWnd), swShowMinimized)
 	}
 
 	return sendErr == nil, sendErr
+}
+
+// setTeamsWindowCount records the real found-window count in shared state.
+func setTeamsWindowCount(state *websocket.ServiceState, n int) {
+	if state == nil {
+		return
+	}
+	state.Mutex.Lock()
+	state.TeamsWindowCount = n
+	state.Mutex.Unlock()
 }
 
 func (tm *TeamsManager) SendKeysToTeams(ctx context.Context, state *websocket.ServiceState) error {
@@ -1236,19 +1112,32 @@ func (tm *TeamsManager) SendKeysToTeams(ctx context.Context, state *websocket.Se
 		return ctx.Err()
 	}
 
-	// Check for user input activity first - detects keyboard, mouse, and touch input
-	inputThreshold := 2000 * time.Millisecond
-	if tm.config != nil {
-		inputThreshold = tm.config.GetInputThreshold()
+	// Nil-config guard: fall back to a zero Config (getter defaults) instead
+	// of panicking halfway through on GetFocusDelay() etc.
+	cfg := tm.config
+	if cfg == nil {
+		cfg = &config.Config{}
 	}
-	inputDetector := NewInputDetectorWithThreshold(inputThreshold)
-	if inputDetector.IsUserInputActive() {
+
+	// Check for user input activity first - detects keyboard, mouse, and touch input.
+	// Reuse one detector instead of allocating a fresh one per call.
+	if tm.inputDetector == nil {
+		tm.inputDetector = NewInputDetectorWithThreshold(cfg.GetInputThreshold())
+	}
+	if tm.inputDetector.IsUserInputActive() {
 		slog.Debug("User input detected, deferring Teams key send to avoid interference")
 		return ErrUserInputActive
 	}
 
-	// Support global activity mode: send key without any window focus changes
-	if tm.config != nil && tm.config.GetActivityMode() == "global" {
+	// Support global activity mode: send key without any window focus changes.
+	// Still verify a Teams window exists (and report the real count) — sending
+	// F15 to an unrelated foreground app and reporting success was wrong.
+	if cfg.GetActivityMode() == "global" {
+		hwnds := tm.FindTeamsWindows()
+		setTeamsWindowCount(state, len(hwnds))
+		if len(hwnds) == 0 {
+			return tm.handleTeamsNotFound(state)
+		}
 		if err := tm.sendKeystrokes(); err != nil {
 			return fmt.Errorf("❌ global key send failed: %w", err)
 		}
@@ -1257,17 +1146,15 @@ func (tm *TeamsManager) SendKeysToTeams(ctx context.Context, state *websocket.Se
 	}
 
 	hwnds := tm.FindTeamsWindows()
+	setTeamsWindowCount(state, len(hwnds))
 	if len(hwnds) == 0 {
 		return tm.handleTeamsNotFound(state)
 	}
 
-	// Reset failure count on success
-	tm.retryState.FailureCount = 0
-
 	// Get configurable delays
-	focusDelay := tm.config.GetFocusDelay()
-	restoreDelay := tm.config.GetRestoreDelay()
-	keyProcessDelay := tm.config.GetKeyProcessDelay()
+	focusDelay := cfg.GetFocusDelay()
+	restoreDelay := cfg.GetRestoreDelay()
+	keyProcessDelay := cfg.GetKeyProcessDelay()
 
 	// Store the currently focused window to restore it later
 	currentWindow, _, _ := procGetForegroundWindow.Call()
@@ -1290,28 +1177,11 @@ func (tm *TeamsManager) SendKeysToTeams(ctx context.Context, state *websocket.Se
 		var pid uint32
 		_, _, _ = procGetWindowThreadProcessID.Call(currentWindow, uintptr(unsafe.Pointer(&pid)))
 		if pid != 0 {
-			if hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid); err == nil && hProcess != 0 {
-				var exeName [windows.MAX_PATH]uint16
-				size := uint32(len(exeName))
-				if err := windows.QueryFullProcessImageName(hProcess, 0, &exeName[0], &size); err == nil {
-					exePath := windows.UTF16ToString(exeName[:size])
-					lastSlash := strings.LastIndexByte(exePath, '\\')
-					var exeBase string
-					if lastSlash != -1 {
-						exeBase = exePath[lastSlash+1:]
-					} else {
-						exeBase = exePath
-					}
-					slog.Debug("Current foreground before focus attempt",
-						slog.Uint64("fg_hwnd", uint64(currentWindow)),
-						slog.Uint64("fg_pid", uint64(pid)),
-						slog.String("fg_exe", exeBase))
-				}
-				if err := windows.CloseHandle(hProcess); err != nil {
-					slog.Debug("Failed to close process handle in current window detection",
-						slog.String("error", err.Error()),
-						slog.Uint64("pid", uint64(pid)))
-				}
+			if exeBase := exeBaseForPID(pid); exeBase != "" {
+				slog.Debug("Current foreground before focus attempt",
+					slog.Uint64("fg_hwnd", uint64(currentWindow)),
+					slog.Uint64("fg_pid", uint64(pid)),
+					slog.String("fg_exe", exeBase))
 			}
 		}
 
@@ -1324,18 +1194,27 @@ func (tm *TeamsManager) SendKeysToTeams(ctx context.Context, state *websocket.Se
 
 	successCount := 0
 	var lastError error
+	var activatedWindow uintptr
 
 	for _, hWnd := range hwnds {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		ok, err := tm.processSingleTeamsWindow(hWnd, focusDelay, restoreDelay)
 		if ok {
 			successCount++
+			activatedWindow = uintptr(hWnd)
+			// One successful F15 to a focused Teams window is enough to keep
+			// presence green; processing every window just steals/restores
+			// focus repeatedly for seconds.
+			break
 		}
 		if err != nil {
 			lastError = err
 		}
 	}
 
-	tm.restoreOriginalState(currentWindow, keyProcessDelay)
+	tm.restoreOriginalState(currentWindow, activatedWindow, keyProcessDelay)
 
 	if successCount > 0 {
 		slog.Debug("Sent keys to Teams windows",
@@ -1354,7 +1233,7 @@ func (tm *TeamsManager) SendKeysToTeams(ctx context.Context, state *websocket.Se
 	return fmt.Errorf("❌ failed to send keys to any Teams window")
 }
 
-func (tm *TeamsManager) handleTeamsNotFound(_ *websocket.ServiceState) error {
-	tm.retryState.FailureCount++
+func (tm *TeamsManager) handleTeamsNotFound(state *websocket.ServiceState) error {
+	setTeamsWindowCount(state, 0)
 	return fmt.Errorf("❌ no Teams windows found")
 }

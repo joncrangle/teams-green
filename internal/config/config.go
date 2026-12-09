@@ -59,6 +59,11 @@ type Config struct {
 
 	// PidFilePath overrides the default PID file path (useful for tests)
 	PidFilePath string
+
+	// Cached PidFile() result, keyed on the inputs that determine it, so the
+	// path is resolved (and the directory created) only once per operation.
+	pidFileCache    string
+	pidFileCacheKey string
 }
 
 // GetFocusDelay returns the focus delay as a time.Duration with fallback to default
@@ -90,7 +95,7 @@ func (cfg *Config) GetInputThreshold() time.Duration {
 	if cfg.InputThresholdMs > 0 {
 		return time.Duration(cfg.InputThresholdMs) * time.Millisecond
 	}
-	return 500 * time.Millisecond
+	return 2000 * time.Millisecond
 }
 
 // GetWebSocketReadTimeout returns the read timeout in seconds with fallback to default
@@ -131,8 +136,21 @@ func (cfg *Config) GetActivityMode() string {
 	return mode
 }
 
-// PidFile returns the path to the PID file.
+// PidFile returns the path to the PID file. The result is cached on cfg
+// (keyed on PidFilePath/LOCALAPPDATA/TEMP) so repeated calls within an
+// operation return the identical path without re-running MkdirAll.
 func (cfg *Config) PidFile() string {
+	key := cfg.PidFilePath + "\x00" + os.Getenv("LOCALAPPDATA") + "\x00" + os.Getenv("TEMP")
+	if cfg.pidFileCache != "" && cfg.pidFileCacheKey == key {
+		return cfg.pidFileCache
+	}
+	result := cfg.resolvePidFile()
+	cfg.pidFileCache = result
+	cfg.pidFileCacheKey = key
+	return result
+}
+
+func (cfg *Config) resolvePidFile() string {
 	if cfg.PidFilePath != "" {
 		return cfg.PidFilePath
 	}
@@ -161,19 +179,70 @@ var (
 )
 
 type LogFileCloser struct {
-	file   *os.File
-	closed *bool
-	mu     *sync.RWMutex
+	file     *os.File
+	closed   *bool
+	mu       *sync.RWMutex
+	path     string // for in-run rotation; empty disables it
+	maxBytes int64  // rotation threshold; 0 disables
+	written  int64  // bytes currently in file (seeded from existing size)
+	cfg      *Config
 }
 
 func (lfc *LogFileCloser) Write(p []byte) (n int, err error) {
-	lfc.mu.RLock()
-	defer lfc.mu.RUnlock()
+	lfc.mu.Lock()
 
 	if *lfc.closed || lfc.file == nil {
+		lfc.mu.Unlock()
 		return 0, fmt.Errorf("log file is closed")
 	}
-	return lfc.file.Write(p)
+	rotated := false
+	// Rotate during the run, not just at startup: a long-lived daemon would
+	// otherwise grow the logfile without bound until restarted.
+	if lfc.maxBytes > 0 && lfc.path != "" && lfc.written+int64(len(p)) > lfc.maxBytes {
+		lfc.rotateLocked()
+		rotated = lfc.file != nil
+		if lfc.file == nil {
+			lfc.mu.Unlock()
+			return 0, fmt.Errorf("log file is closed after rotation failure")
+		}
+	}
+	n, err = lfc.file.Write(p)
+	lfc.written += int64(n)
+	lfc.mu.Unlock()
+
+	// Prune aged-out rotated logs after a rotation — outside the lock,
+	// because cleanupOldLogs logs through this same writer.
+	if rotated && lfc.cfg != nil {
+		if cerr := cleanupOldLogs(lfc.cfg); cerr != nil {
+			slog.Warn("Failed to cleanup old log files", slog.String("error", cerr.Error()))
+		}
+	}
+	return n, err
+}
+
+// rotateLocked renames the current logfile aside and opens a fresh one.
+// Caller must hold mu (write lock). Best-effort: on failure the writer is
+// left closed and Write reports an error. Failures go to stderr, not slog:
+// logging through slog here would re-enter Write and deadlock on mu.
+func (lfc *LogFileCloser) rotateLocked() {
+	old := lfc.file
+	_ = old.Close()
+	lfc.file = nil
+	if logFile == old {
+		logFile = nil
+	}
+	rotated := fmt.Sprintf("%s.%s", lfc.path, time.Now().Format("2006-01-02T15-04-05.000000"))
+	if err := os.Rename(lfc.path, rotated); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to rotate log file during run: %v\n", err)
+	}
+	f, err := os.OpenFile(lfc.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to reopen log file after rotation: %v\n", err)
+		return
+	}
+	lfc.file = f
+	logFile = f // keep the package-level handle pointing at the live file
+	lfc.written = 0
 }
 
 func (lfc *LogFileCloser) Close() error {
@@ -230,6 +299,16 @@ func setupLogFile(cfg *Config) (io.Writer, error) {
 		return nil, fmt.Errorf("failed to create log directory: %w", err)
 	}
 
+	// Close any previously-open log file BEFORE rotation: renaming an open
+	// file fails on Windows.
+	logFileMutex.Lock()
+	if logFile != nil && !logFileClosed {
+		logFile.Close()
+		logFile = nil
+	}
+	logFileClosed = true
+	logFileMutex.Unlock()
+
 	// Handle rotation if enabled
 	if cfg.LogRotate {
 		if err := rotateLogIfNeeded(cfg); err != nil {
@@ -244,12 +323,6 @@ func setupLogFile(cfg *Config) (io.Writer, error) {
 	logFileMutex.Lock()
 	defer logFileMutex.Unlock()
 
-	// Close existing log file if open
-	if logFile != nil && !logFileClosed {
-		logFile.Close()
-		logFile = nil
-	}
-
 	file, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open log file: %w", err)
@@ -257,11 +330,20 @@ func setupLogFile(cfg *Config) (io.Writer, error) {
 
 	logFile = file
 	logFileClosed = false
-	return &LogFileCloser{
+	lfc := &LogFileCloser{
 		file:   file,
 		closed: &logFileClosed,
 		mu:     &logFileMutex,
-	}, nil
+		path:   cfg.LogFile,
+		cfg:    cfg,
+	}
+	if cfg.LogRotate && cfg.MaxLogSize > 0 {
+		lfc.maxBytes = int64(cfg.MaxLogSize) * 1024 * 1024
+		if st, statErr := file.Stat(); statErr == nil {
+			lfc.written = st.Size()
+		}
+	}
+	return lfc, nil
 }
 
 // CloseLogFile should be called during shutdown to properly close the log file
@@ -311,46 +393,42 @@ func cleanupOldLogs(cfg *Config) error {
 		return fmt.Errorf("failed to read log directory: %w", err)
 	}
 
-	// Find all rotated log files
-	var rotatedLogs []string
+	// Find all rotated log files, statting each exactly once.
+	type rotatedLog struct {
+		path    string
+		modTime time.Time
+	}
+	var rotatedLogs []rotatedLog
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
-
 		name := entry.Name()
 		if strings.HasPrefix(name, baseLogName+".") && len(name) > len(baseLogName)+1 {
-			rotatedLogs = append(rotatedLogs, filepath.Join(logDir, name))
+			p := filepath.Join(logDir, name)
+			if info, err := entry.Info(); err == nil {
+				rotatedLogs = append(rotatedLogs, rotatedLog{path: p, modTime: info.ModTime()})
+			}
 		}
 	}
 
 	// Sort by modification time (newest first)
 	sort.Slice(rotatedLogs, func(i, j int) bool {
-		statI, errI := os.Stat(rotatedLogs[i])
-		statJ, errJ := os.Stat(rotatedLogs[j])
-		if errI != nil || errJ != nil {
-			return false
-		}
-		return statI.ModTime().After(statJ.ModTime())
+		return rotatedLogs[i].modTime.After(rotatedLogs[j].modTime)
 	})
 
 	maxAge := time.Duration(cfg.MaxLogAge) * 24 * time.Hour
 	now := time.Now()
 
 	// Remove logs older than MaxLogAge days
-	for _, logPath := range rotatedLogs {
-		stat, err := os.Stat(logPath)
-		if err != nil {
-			continue
-		}
-
-		if now.Sub(stat.ModTime()) > maxAge {
-			if err := os.Remove(logPath); err != nil {
+	for _, rl := range rotatedLogs {
+		if now.Sub(rl.modTime) > maxAge {
+			if err := os.Remove(rl.path); err != nil {
 				slog.Warn("Failed to remove old log file",
-					slog.String("file", logPath),
+					slog.String("file", rl.path),
 					slog.String("error", err.Error()))
 			} else {
-				slog.Debug("Removed old log file", slog.String("file", logPath))
+				slog.Debug("Removed old log file", slog.String("file", rl.path))
 			}
 		}
 	}
@@ -512,7 +590,9 @@ func validateLogDirectory(logDir string) error {
 	logDirLower := strings.ToLower(logDir)
 	for _, sysDir := range systemDirs {
 		sysDirLower := strings.ToLower(sysDir)
-		if strings.HasPrefix(logDirLower, sysDirLower) {
+		// Match the directory itself or a path beneath it — not a sibling
+		// that merely shares the prefix (e.g. C:\WindowsApps vs C:\Windows).
+		if logDirLower == sysDirLower || strings.HasPrefix(logDirLower, sysDirLower+"\\") || strings.HasPrefix(logDirLower, sysDirLower+"/") {
 			return fmt.Errorf("cannot write logs to system directory: %s", logDir)
 		}
 	}
@@ -528,7 +608,9 @@ func validateLogDirectory(logDir string) error {
 }
 
 func checkPortAvailable(port int) error {
-	addr := ":" + strconv.Itoa(port)
+	// Probe the same loopback address the WebSocket server binds, not the
+	// wildcard address (which can false-conflict with other interfaces).
+	addr := "127.0.0.1:" + strconv.Itoa(port)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

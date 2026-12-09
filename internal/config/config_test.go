@@ -345,8 +345,9 @@ func TestPidFileInitialization(t *testing.T) {
 }
 
 func TestConfigValidationPortUnavailable(t *testing.T) {
-	// Acquire a real listener to hold a port open
-	ln, err := net.Listen("tcp", ":0")
+	// Acquire a real listener to hold a port open on loopback (the address
+	// the WebSocket server binds and checkPortAvailable probes)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed to open ephemeral listener: %v", err)
 	}
@@ -434,5 +435,78 @@ func TestDelayMethods(t *testing.T) {
 				t.Errorf("GetKeyProcessDelay() = %v, expected %v", got, tt.expected["keyprocess"])
 			}
 		})
+	}
+}
+
+// TestLogFileCloserRotatesDuringRun: writes past the size threshold rotate
+// the file mid-run, the rotated content is preserved, and writing continues
+// into the fresh file (the old behaviour only rotated at startup).
+func TestLogFileCloserRotatesDuringRun(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.log")
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open log: %v", err)
+	}
+	closed := false
+	lfc := &LogFileCloser{
+		file:     f,
+		closed:   &closed,
+		mu:       &logFileMutex,
+		path:     path,
+		maxBytes: 1024,
+		cfg:      &Config{LogFile: path, LogRotate: true, MaxLogAge: 30},
+	}
+	// rotateLocked updates the package-level logFile; restore globals after.
+	defer func() {
+		logFile = nil
+		logFileClosed = true
+	}()
+
+	chunk := strings.Repeat("a", 600)
+	if _, err := lfc.Write([]byte(chunk)); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	// Second write would exceed 1024 bytes -> rotation must happen first.
+	if _, err := lfc.Write([]byte(chunk)); err != nil {
+		t.Fatalf("second write (rotate): %v", err)
+	}
+	if _, err := lfc.Write([]byte("tail")); err != nil {
+		t.Fatalf("third write: %v", err)
+	}
+	if err := lfc.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 2 {
+		t.Fatalf("expected current + 1 rotated log, got %v", names)
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read current log: %v", err)
+	}
+	if string(current) != chunk+"tail" {
+		t.Errorf("current log content = %d bytes %q..., want second chunk + tail", len(current), current[:min(10, len(current))])
+	}
+	for _, name := range names {
+		if name == "app.log" {
+			continue
+		}
+		rotated, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("read rotated log: %v", err)
+		}
+		if string(rotated) != chunk {
+			t.Errorf("rotated log %s = %d bytes, want first chunk (600)", name, len(rotated))
+		}
 	}
 }

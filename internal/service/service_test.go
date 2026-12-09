@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"slices"
@@ -165,5 +166,52 @@ func TestDiscoverTeamsExecutables(t *testing.T) {
 		if !found {
 			t.Errorf("expected to find executable '%s' in discovered list", expected)
 		}
+	}
+}
+
+// TestHandleFailureSchedulesBackoffWithoutSleep: above the backoff threshold
+// handleFailure must push the next attempt out by the backoff duration
+// *without sleeping* (the old implementation blocked the loop for up to 60s),
+// and at/below the threshold it must leave the schedule untouched.
+func TestHandleFailureSchedulesBackoffWithoutSleep(t *testing.T) {
+	cfg := &config.Config{Interval: 10, LogFormat: "text"}
+	svc := NewService(cfg)
+
+	setStreak := func(n int) {
+		svc.state.Mutex.Lock()
+		svc.state.FailureStreak = n
+		svc.state.Mutex.Unlock()
+	}
+	setNext := func(at time.Time) {
+		svc.activityCheckMutex.Lock()
+		svc.nextTeamsActivity = at
+		svc.activityCheckMutex.Unlock()
+	}
+	getNext := func() time.Time {
+		svc.activityCheckMutex.RLock()
+		defer svc.activityCheckMutex.RUnlock()
+		return svc.nextTeamsActivity
+	}
+
+	// High streak (15): cap backoff is 60s. teamsMissingCount=99 skips the
+	// log/broadcast block.
+	setStreak(15)
+	setNext(time.Now())
+	start := time.Now()
+	svc.handleFailure(context.Background(), errors.New("boom"), 99)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("handleFailure took %v; backoff must schedule, not sleep", elapsed)
+	}
+	if next := getNext(); next.Before(start.Add(59*time.Second)) || next.After(start.Add(62*time.Second)) {
+		t.Errorf("nextTeamsActivity = %v, want ~60s after %v", next, start)
+	}
+
+	// Low streak: schedule untouched.
+	setStreak(5)
+	sentinel := time.Now().Add(42 * time.Second)
+	setNext(sentinel)
+	svc.handleFailure(context.Background(), errors.New("boom"), 99)
+	if next := getNext(); !next.Equal(sentinel) {
+		t.Errorf("nextTeamsActivity = %v, want unchanged %v at low streak", next, sentinel)
 	}
 }

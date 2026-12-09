@@ -59,24 +59,26 @@ func (id *inputDetector) GetTimeSinceLastInput() time.Duration {
 
 	ret, _, _ := procGetLastInputInfo.Call(uintptr(unsafe.Pointer(&lii)))
 	if ret == 0 {
-		// API call failed - assume no recent input for safety
-		slog.Debug("GetLastInputInfo failed, assuming no recent input")
-		return time.Hour
+		// API call failed: assume input IS active (defer Teams activity).
+		// The opposite default would steal focus exactly when detection is
+		// broken.
+		slog.Debug("GetLastInputInfo failed, assuming recent input")
+		return 0
 	}
 
 	currentTick, _, _ := procGetTickCount.Call()
 
-	// Handle tick count wraparound (occurs every ~49.7 days of system uptime)
-	// Use 64-bit arithmetic to prevent overflow when adding two 32-bit values
-	var timeSinceInput uint64
-	if currentTick >= uintptr(lii.dwTime) {
-		timeSinceInput = uint64(currentTick) - uint64(lii.dwTime)
-	} else {
-		// Wraparound occurred: calculate elapsed time across the boundary
-		timeSinceInput = (uint64(0xFFFFFFFF) - uint64(lii.dwTime)) + uint64(currentTick)
-	}
+	return time.Duration(elapsedTicks(uint32(currentTick), lii.dwTime)) * time.Millisecond
+}
 
-	return time.Duration(timeSinceInput) * time.Millisecond
+// elapsedTicks returns current-last in 32-bit tick arithmetic, handling the
+// ~49.7-day wraparound. Pure function for testing.
+func elapsedTicks(current, last uint32) uint64 {
+	if current >= last {
+		return uint64(current) - uint64(last)
+	}
+	// Wrapped: elapsed = (2^32 - last) + current (mod 2^32 arithmetic).
+	return (uint64(0xFFFFFFFF) - uint64(last) + 1) + uint64(current)
 }
 
 // IsUserInputActive checks if any user input (keyboard, mouse, touch) occurred recently.
