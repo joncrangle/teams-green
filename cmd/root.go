@@ -31,6 +31,11 @@ var rootCmd = &cobra.Command{
 	Long: `Teams-Green keeps your Microsoft Teams status active by sending 
 periodic keys to prevent the status from going idle.`,
 	Version: "dev",
+	// Bare `teams-green` behaves like `teams-green start` (flags are bound
+	// to the root command in init, mirroring start's shortcuts).
+	RunE: func(_ *cobra.Command, _ []string) error {
+		return runStart()
+	},
 }
 
 var versionCmd = &cobra.Command{
@@ -49,11 +54,17 @@ var startCmd = &cobra.Command{
 	Short: "Start Teams-Green",
 	Long:  "Start Teams-Green in the background to keep Teams status active",
 	RunE: func(_ *cobra.Command, _ []string) error {
-		if err := cfg.Validate(); err != nil {
-			return err
-		}
-		return startService()
+		return runStart()
 	},
+}
+
+// runStart validates config and starts the service (shared by `start` and
+// the root command, so bare `teams-green` is equivalent to `teams-green start`).
+func runStart() error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	return startService()
 }
 
 var stopCmd = &cobra.Command{
@@ -119,6 +130,9 @@ var runCmd = &cobra.Command{
 	Short:  "Internal command to run Teams-Green",
 	Hidden: true,
 	RunE: func(_ *cobra.Command, _ []string) error {
+		if err := cfg.Validate(); err != nil {
+			return err
+		}
 		svc := service.NewService(cfg)
 		return svc.Run()
 	},
@@ -150,10 +164,19 @@ func addConfigFlags(cmd *cobra.Command, includeShortcuts bool) {
 	cmd.Flags().IntVar(&cfg.KeyProcessDelayMs, "key-process-delay", defaultKeyDelayMs, "Delay before restoring original focus (milliseconds)")
 	cmd.Flags().IntVar(&cfg.InputThresholdMs, "input-threshold", 2000, "Consider input active if occurred within this many milliseconds")
 	cmd.Flags().StringVar(&cfg.ActivityMode, "activity-mode", "focus", "Activity mode: 'focus' (bring Teams forward) or 'global' (send key without focus change)")
+	cmd.Flags().IntVar(&cfg.WebSocketReadTimeout, "websocket-read-timeout", 0, "WebSocket read timeout in seconds (0 = default 60)")
+	cmd.Flags().IntVar(&cfg.WebSocketWriteTimeout, "websocket-write-timeout", 0, "WebSocket write timeout in seconds (0 = default 60)")
+	cmd.Flags().IntVar(&cfg.WebSocketIdleTimeout, "websocket-idle-timeout", 0, "WebSocket idle timeout in seconds (0 = default 300)")
 }
 
 func init() {
-	// Add flags to commands using helper function
+	// Persistent pid-file flag: inherited by every subcommand (including
+	// stop/status, which otherwise have no flags) so a non-default pidfile
+	// location works uniformly across start/stop/status/toggle.
+	rootCmd.PersistentFlags().StringVar(&cfg.PidFilePath, "pid-file", "", "PID file path (default: %LOCALAPPDATA%\\teams-green\\teams-green.pid)")
+
+	// Root itself is the default `start` command, with start's shortcuts.
+	addConfigFlags(rootCmd, true)   // Bare `teams-green` == `teams-green start`
 	addConfigFlags(startCmd, true)  // Include shortcuts for user-facing commands
 	addConfigFlags(toggleCmd, true) // Include shortcuts for user-facing commands
 	addConfigFlags(runCmd, false)   // No shortcuts for internal command

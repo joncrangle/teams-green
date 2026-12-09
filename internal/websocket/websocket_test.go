@@ -2,7 +2,9 @@ package websocket
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -383,5 +385,266 @@ func TestBroadcastBufferPool(t *testing.T) {
 
 	if event2.Timestamp.IsZero() {
 		t.Error("second event timestamp should be set")
+	}
+}
+
+// --- End-to-end tests over a real socket (previously no test ever dialled) ---
+
+type testWSConfig struct {
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	idleTimeout  time.Duration
+}
+
+func (c *testWSConfig) GetFocusDelay() time.Duration            { return time.Millisecond }
+func (c *testWSConfig) GetRestoreDelay() time.Duration          { return time.Millisecond }
+func (c *testWSConfig) GetKeyProcessDelay() time.Duration       { return time.Millisecond }
+func (c *testWSConfig) GetInputThreshold() time.Duration        { return time.Second }
+func (c *testWSConfig) IsDebugEnabled() bool                    { return false }
+func (c *testWSConfig) GetActivityMode() string                 { return "focus" }
+func (c *testWSConfig) GetWebSocketReadTimeout() time.Duration  { return c.readTimeout }
+func (c *testWSConfig) GetWebSocketWriteTimeout() time.Duration { return c.writeTimeout }
+func (c *testWSConfig) GetWebSocketIdleTimeout() time.Duration  { return c.idleTimeout }
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func startTestWSServer(t *testing.T, cfg *testWSConfig) (string, *ServiceState) {
+	t.Helper()
+	state := &ServiceState{
+		State:            "running",
+		PID:              4242,
+		Clients:          make(map[*websocket.Conn]bool),
+		LastActivity:     time.Now(),
+		TeamsWindowCount: 3,
+		FailureStreak:    2,
+		WriteTimeout:     cfg.writeTimeout,
+	}
+	server := NewServer(freePort(t), state, cfg)
+	if err := server.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	t.Cleanup(server.Stop)
+	return fmt.Sprintf("127.0.0.1:%d", server.port), state
+}
+
+func dialWS(t *testing.T, addr string) *websocket.Conn {
+	t.Helper()
+	var conn *websocket.Conn
+	var err error
+	for range 40 {
+		conn, err = websocket.Dial("ws://"+addr+"/", "", "http://127.0.0.1:8765")
+		if err == nil {
+			return conn
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("dial %s: %v", addr, err)
+	return nil
+}
+
+func receiveEvent(t *testing.T, conn *websocket.Conn) Event {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	var msg string
+	if err := websocket.Message.Receive(conn, &msg); err != nil {
+		t.Fatalf("receive: %v", err)
+	}
+	var ev Event
+	if err := json.Unmarshal([]byte(msg), &ev); err != nil {
+		t.Fatalf("unmarshal %q: %v", msg, err)
+	}
+	return ev
+}
+
+// TestWebSocketServerSameInstanceRestart is the regression test for the
+// closed-done-channel panic when restarting a stopped Server instance.
+func TestWebSocketServerSameInstanceRestart(t *testing.T) {
+	state := &ServiceState{State: "running", PID: 1, Clients: make(map[*websocket.Conn]bool)}
+	server := NewServer(freePort(t), state, &defaultConfigProvider{})
+
+	for i := range 2 {
+		if err := server.Start(); err != nil {
+			t.Fatalf("incarnation %d: Start: %v", i, err)
+		}
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", server.port), time.Second)
+		if err != nil {
+			t.Fatalf("incarnation %d: dial listener: %v", i, err)
+		}
+		conn.Close()
+		server.Stop()
+	}
+}
+
+func TestWebSocketEndToEnd(t *testing.T) {
+	cfg := &testWSConfig{readTimeout: 5 * time.Second, writeTimeout: 2 * time.Second, idleTimeout: time.Minute}
+	addr, state := startTestWSServer(t, cfg)
+
+	conn := dialWS(t, addr)
+	defer conn.Close()
+
+	// Initial status push carries the live counters.
+	ev := receiveEvent(t, conn)
+	if ev.Type != "status" || ev.Status != "running" || ev.PID != 4242 || ev.TeamsWindowCount != 3 || ev.FailureStreak != 2 {
+		t.Fatalf("unexpected initial event: %+v", ev)
+	}
+
+	// Concurrent broadcasts racing a ping/pong exchange (run with -race):
+	// broadcasts must arrive, and a pong must eventually arrive too.
+	state.Mutex.Lock()
+	state.TeamsWindowCount = 5
+	state.FailureStreak = 0
+	state.Mutex.Unlock()
+
+	broadcastsDone := make(chan struct{})
+	go func() {
+		defer close(broadcastsDone)
+		for range 10 {
+			Broadcast(&Event{Service: "teams-green", Status: "running", PID: 4242, Message: "tick"}, state)
+		}
+	}()
+
+	pingMsg, err := json.Marshal(Event{Type: "ping"})
+	if err != nil {
+		t.Fatalf("marshal ping: %v", err)
+	}
+	if err := websocket.Message.Send(conn, string(pingMsg)); err != nil {
+		t.Fatalf("send ping: %v", err)
+	}
+
+	sawBroadcast, sawPong := false, false
+	for range 30 {
+		ev = receiveEvent(t, conn)
+		switch {
+		case ev.Type == "pong":
+			sawPong = true
+			if ev.TeamsWindowCount != 5 {
+				t.Errorf("pong teams_windows = %d, want 5", ev.TeamsWindowCount)
+			}
+		case ev.Message == "tick":
+			sawBroadcast = true
+			if ev.TeamsWindowCount != 5 || ev.FailureStreak != 0 {
+				t.Errorf("broadcast counters = %d/%d, want 5/0", ev.TeamsWindowCount, ev.FailureStreak)
+			}
+		}
+		if sawPong && sawBroadcast {
+			break
+		}
+	}
+	<-broadcastsDone
+	if !sawPong {
+		t.Error("never received pong")
+	}
+	if !sawBroadcast {
+		t.Error("never received broadcast")
+	}
+}
+
+func TestWebSocketOversizedMessageDisconnects(t *testing.T) {
+	cfg := &testWSConfig{readTimeout: 5 * time.Second, writeTimeout: 2 * time.Second, idleTimeout: time.Minute}
+	addr, _ := startTestWSServer(t, cfg)
+
+	conn := dialWS(t, addr)
+	defer conn.Close()
+	_ = receiveEvent(t, conn) // initial status
+
+	// 32KiB frame >> server MaxPayloadBytes (10KiB): receive must fail
+	// server-side and the connection be closed, not buffered whole.
+	_ = websocket.Message.Send(conn, strings.Repeat("x", 32*1024))
+
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	var msg string
+	if err := websocket.Message.Receive(conn, &msg); err == nil {
+		t.Fatalf("expected disconnect after oversized message, received %q", msg)
+	}
+}
+
+func TestWebSocketIdleTimeout(t *testing.T) {
+	cfg := &testWSConfig{readTimeout: 50 * time.Millisecond, writeTimeout: time.Second, idleTimeout: 250 * time.Millisecond}
+	addr, _ := startTestWSServer(t, cfg)
+
+	conn := dialWS(t, addr)
+	defer conn.Close()
+	_ = receiveEvent(t, conn) // initial status
+
+	start := time.Now()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	var msg string
+	err := websocket.Message.Receive(conn, &msg)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected idle disconnect, received %q after %v", msg, elapsed)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Errorf("disconnected after %v, want >= ~250ms idle timeout (read timeout must not kill early)", elapsed)
+	}
+}
+
+func TestIsValidOrigin(t *testing.T) {
+	tests := []struct {
+		origin string
+		want   bool
+	}{
+		{"http://localhost:8765", true},
+		{"http://127.0.0.1:3000", true},
+		{"https://localhost", true},
+		{"ws://127.0.0.1:9999", true},
+		{"http://[::1]:8765", true},
+		{"http://localhost.evil.com", false},
+		{"http://localhost:8765@evil.com", false}, // userinfo trick: host is evil.com
+		{"https://evil.com", false},
+		{"http://sub.localhost:8080", false},
+		{"ftp://localhost:21", false},
+		{"", false},
+		{"://garbage", false},
+	}
+	for _, tt := range tests {
+		if got := isValidOrigin(tt.origin); got != tt.want {
+			t.Errorf("isValidOrigin(%q) = %v, want %v", tt.origin, got, tt.want)
+		}
+	}
+}
+
+// TestServerServeErrorSurfaced: an unexpected Serve failure (listener closed
+// underneath) must be recorded and reflected in service state, not silently
+// logged while everything else keeps reporting "running".
+func TestServerServeErrorSurfaced(t *testing.T) {
+	state := &ServiceState{State: "running", PID: 7, Clients: make(map[*websocket.Conn]bool)}
+	server := NewServer(freePort(t), state, &defaultConfigProvider{})
+	if err := server.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer server.Stop()
+
+	if err := server.listener.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for server.ServeError() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := server.ServeError(); err == nil {
+		t.Fatal("ServeError() = nil after listener failure, want the serve error")
+	}
+
+	state.Mutex.RLock()
+	gotState := state.State
+	state.Mutex.RUnlock()
+	if gotState != "error" {
+		t.Errorf("state = %q after serve failure, want \"error\"", gotState)
 	}
 }

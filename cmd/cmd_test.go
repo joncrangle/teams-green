@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -138,6 +139,19 @@ func TestRunCommand(t *testing.T) {
 	if flags == nil {
 		t.Fatal("run command should have flags")
 	}
+
+	// The background launcher forwards these to `run`; if any is missing the
+	// child exits with "unknown flag" (this is how the dropped-config bug
+	// would have resurfaced).
+	for _, flagName := range []string{
+		"activity-mode", "focus-delay", "restore-delay", "key-process-delay",
+		"input-threshold", "max-log-size", "max-log-age",
+		"websocket-read-timeout", "websocket-write-timeout", "websocket-idle-timeout",
+	} {
+		if flags.Lookup(flagName) == nil {
+			t.Errorf("run command should have --%s flag (forwarded by start)", flagName)
+		}
+	}
 }
 
 func TestConfigInitialization(t *testing.T) {
@@ -266,4 +280,71 @@ func TestExecuteFunction(t *testing.T) {
 
 	// Note: Execute() calls os.Exit(1) on error, so we can't test error cases easily
 	// This test mainly ensures the function exists and is structured correctly
+}
+
+// TestRunRejectsInvalidInterval: `run --interval=0` must be a validation
+// error (it used to reach time.NewTicker(0) and panic). Uses ExecuteC so
+// cobra returns the error instead of Execute() calling os.Exit.
+func TestRunRejectsInvalidInterval(t *testing.T) {
+	defer func() { cfg.Interval = defaultIntervalSeconds }()
+	defer rootCmd.SetArgs(nil)
+	rootCmd.SilenceUsage = true
+	rootCmd.SilenceErrors = true
+	defer func() {
+		rootCmd.SilenceUsage = false
+		rootCmd.SilenceErrors = false
+	}()
+
+	rootCmd.SetArgs([]string{"run", "--interval=0"})
+	_, err := rootCmd.ExecuteC()
+	if err == nil {
+		t.Fatal("run --interval=0: expected validation error, got nil")
+	}
+	if !strings.Contains(err.Error(), "interval") {
+		t.Errorf("run --interval=0: error %q should mention interval", err.Error())
+	}
+}
+
+// TestRootDefaultsToStartAndPidFileFlag: bare `teams-green` is `start`
+// (root carries start's flags/RunE, validated before anything launches),
+// and --pid-file is a persistent root flag inherited by stop/status.
+func TestRootDefaultsToStartAndPidFileFlag(t *testing.T) {
+	if rootCmd.RunE == nil {
+		t.Fatal("root command should default to start (RunE is nil)")
+	}
+	if rootCmd.PersistentFlags().Lookup("pid-file") == nil {
+		t.Error("root should define persistent --pid-file flag")
+	}
+	if rootCmd.Flags().Lookup("interval") == nil || rootCmd.Flags().Lookup("debug") == nil {
+		t.Error("root should carry start's flags (default command = start)")
+	}
+	for _, sub := range []*cobra.Command{stopCmd, statusCmd} {
+		if sub.Flags().Lookup("pid-file") == nil && sub.InheritedFlags().Lookup("pid-file") == nil {
+			t.Errorf("%s should inherit --pid-file from root", sub.Use)
+		}
+	}
+
+	defer func() { cfg.Interval = defaultIntervalSeconds }()
+	defer rootCmd.SetArgs(nil)
+	rootCmd.SilenceUsage = true
+	rootCmd.SilenceErrors = true
+	defer func() {
+		rootCmd.SilenceUsage = false
+		rootCmd.SilenceErrors = false
+	}()
+
+	// Bare root with an invalid interval must fail validation, proving the
+	// root path runs the same validation as `start` (and launches nothing).
+	rootCmd.SetArgs([]string{"--interval=0"})
+	if _, err := rootCmd.ExecuteC(); err == nil {
+		t.Fatal("bare `teams-green --interval=0`: expected validation error, got nil")
+	}
+
+	// status with an explicit empty pidfile location reports not-running
+	// instead of touching the default pidfile.
+	rootCmd.SetArgs([]string{"status", "--pid-file", filepath.Join(t.TempDir(), "nope.pid")})
+	if _, err := rootCmd.ExecuteC(); err != nil {
+		t.Fatalf("status --pid-file <missing>: %v", err)
+	}
+	defer func() { cfg.PidFilePath = "" }()
 }

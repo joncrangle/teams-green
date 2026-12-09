@@ -2,10 +2,13 @@ package service
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/joncrangle/teams-green/internal/config"
 )
@@ -280,7 +283,185 @@ func TestWritePidFileAtomic(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("failed to read pid file: %v", readErr)
 	}
-	if strings.TrimSpace(string(content)) != strconv.Itoa(firstPID) {
-		t.Fatalf("pid file content changed unexpectedly: %s", string(content))
+	fields := strings.Fields(string(content))
+	if len(fields) != 2 || fields[0] != strconv.Itoa(firstPID) {
+		t.Fatalf("pid file content changed unexpectedly: %q", string(content))
+	}
+	if fields[1] == "" || fields[1] != expectedExeBase() {
+		t.Errorf("pid file exeBase = %q, want %q", fields[1], expectedExeBase())
+	}
+}
+
+// TestBuildCommandArgsForwardsAllConfig is the regression test for the bug
+// where the daemon child silently reverted most settings to defaults because
+// buildCommandArgs only forwarded a subset of fields.
+func TestBuildCommandArgsForwardsAllConfig(t *testing.T) {
+	cfg := &config.Config{
+		Debug:                 true,
+		Interval:              42,
+		WebSocket:             true,
+		Port:                  9999,
+		LogFormat:             "json",
+		LogFile:               `C:\logs\teams-green.log`,
+		LogRotate:             true,
+		MaxLogSize:            25,
+		MaxLogAge:             7,
+		ActivityMode:          "global",
+		FocusDelayMs:          11,
+		RestoreDelayMs:        22,
+		KeyProcessDelayMs:     33,
+		InputThresholdMs:      44,
+		WebSocketReadTimeout:  55,
+		WebSocketWriteTimeout: 66,
+		WebSocketIdleTimeout:  77,
+	}
+
+	want := []string{
+		"run",
+		"--interval=42",
+		"--websocket",
+		"--port=9999",
+		"--debug",
+		`--log-file=C:\logs\teams-green.log`,
+		"--log-format=json",
+		"--log-rotate",
+		"--activity-mode=global",
+		"--focus-delay=11",
+		"--restore-delay=22",
+		"--key-process-delay=33",
+		"--input-threshold=44",
+		"--max-log-size=25",
+		"--max-log-age=7",
+		"--websocket-read-timeout=55",
+		"--websocket-write-timeout=66",
+		"--websocket-idle-timeout=77",
+	}
+
+	if got := buildCommandArgs(cfg); !reflect.DeepEqual(got, want) {
+		t.Errorf("buildCommandArgs() mismatch\n got: %v\nwant: %v", got, want)
+	}
+}
+
+// TestHelperProcess is a re-exec helper: when the test binary is copied to a
+// differently-named exe and run with TEAMSGREEN_TEST_HELPER=1, this blocks
+// like an unrelated long-lived process. In a normal test run it returns.
+func TestHelperProcess(_ *testing.T) {
+	if os.Getenv("TEAMSGREEN_TEST_HELPER") == "" {
+		return
+	}
+	time.Sleep(time.Hour)
+}
+
+// TestStopRefusesToKillUnrelatedProcess: a pidfile whose PID was reused by an
+// unrelated program must never cause that program to be terminated.
+func TestStopRefusesToKillUnrelatedProcess(t *testing.T) {
+	// Copy this test binary to a differently-named exe so the victim's image
+	// name differs from ours (that mismatch is what the guard checks).
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	raw, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatalf("read self: %v", err)
+	}
+	victimExe := filepath.Join(t.TempDir(), "unrelated.exe")
+	if err := os.WriteFile(victimExe, raw, 0o755); err != nil {
+		t.Fatalf("write victim exe: %v", err)
+	}
+
+	cmd := exec.Command(victimExe, "-test.run=^TestHelperProcess$")
+	cmd.Env = append(os.Environ(), "TEAMSGREEN_TEST_HELPER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start victim: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	victimPID := cmd.Process.Pid
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !IsProcessRunning(victimPID) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !IsProcessRunning(victimPID) {
+		t.Fatalf("victim process %d did not stay running", victimPID)
+	}
+
+	cfg := &config.Config{PidFilePath: filepath.Join(t.TempDir(), "teams-green.pid")}
+	if err := os.WriteFile(cfg.PidFile(), []byte(strconv.Itoa(victimPID)), 0o644); err != nil {
+		t.Fatalf("write pidfile: %v", err)
+	}
+
+	err = Stop(cfg)
+	if err == nil {
+		t.Fatal("Stop should refuse to kill an unrelated process, got nil error")
+	}
+	if !strings.Contains(err.Error(), "not a teams-green process") {
+		t.Errorf("unexpected Stop error: %v", err)
+	}
+	if !IsProcessRunning(victimPID) {
+		t.Error("unrelated victim process was killed by Stop")
+	}
+	if _, statErr := os.Stat(cfg.PidFile()); !os.IsNotExist(statErr) {
+		t.Error("stale pidfile pointing at unrelated process should be cleaned up")
+	}
+}
+
+// TestFailureBackoff table-tests the extracted backoff helper.
+func TestFailureBackoff(t *testing.T) {
+	tests := []struct {
+		streak int
+		want   time.Duration
+	}{
+		{0, 0},
+		{10, 0},
+		{11, 4 * time.Second},
+		{12, 8 * time.Second},
+		{13, 16 * time.Second},
+		{14, 32 * time.Second},
+		{15, 60 * time.Second}, // capped
+		{100, 60 * time.Second},
+	}
+	for _, tt := range tests {
+		if got := failureBackoff(tt.streak); got != tt.want {
+			t.Errorf("failureBackoff(%d) = %v, want %v", tt.streak, got, tt.want)
+		}
+	}
+}
+
+func TestParsePidFileContent(t *testing.T) {
+	tests := []struct {
+		name        string
+		content     string
+		wantPID     int
+		wantExeBase string
+		wantErr     bool
+	}{
+		{"new format", "1234\nteams-green.exe\n", 1234, "teams-green.exe", false},
+		{"legacy pid only", "1234", 1234, "", false},
+		{"legacy with whitespace", "  5678\n", 5678, "", false},
+		{"exe case normalised", "42\nTeams-Green.EXE\n", 42, "teams-green.exe", false},
+		{"empty", "", 0, "", true},
+		{"whitespace only", " \n ", 0, "", true},
+		{"not a number", "abc\n", 0, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parsePidFileContent(tt.content)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parsePidFileContent(%q) err = nil, want error (got %+v)", tt.content, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parsePidFileContent(%q): %v", tt.content, err)
+			}
+			if got.pid != tt.wantPID || got.exeBase != tt.wantExeBase {
+				t.Errorf("parsePidFileContent(%q) = %+v, want pid=%d exeBase=%q", tt.content, got, tt.wantPID, tt.wantExeBase)
+			}
+		})
 	}
 }
