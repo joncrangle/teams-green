@@ -9,7 +9,7 @@ Teams-Green runs in the background and periodically sends a key (F15) to keep yo
 ## Features
 
 - **Background Service**: Runs in a background process
-- **Configurable Intervals**: Set custom activity intervals (default: 180 seconds)
+- **Configurable Intervals**: Set custom activity intervals (default: 150 seconds)
 - **Advanced Timing Control**: Fine-tune focus delays and key processing timing
 - **Input Safety**: Automatic detection and deferral when user is actively typing or using the mouse
 - **Enhanced Activity Detection**: Detects all user input including keyboard, mouse clicks, mouse movement, scroll wheel, and touch input
@@ -52,10 +52,11 @@ just build
 ### Basic Commands
 
 ```bash
-# Start the service
+# Start the service (bare `teams-green` with no subcommand is equivalent)
 teams-green start
 
-# Stop the service
+# Stop the service (asks the daemon to shut down gracefully via its pidfile;
+# force-terminates only if it does not exit within 3 seconds)
 teams-green stop
 
 # Check service status
@@ -63,7 +64,14 @@ teams-green status
 
 # Toggle service on/off
 teams-green toggle
+
+# Use a non-default PID file location (works on every subcommand, e.g.)
+teams-green status --pid-file C:\path\to\custom.pid
 ```
+
+The PID file defaults to `%LOCALAPPDATA%\teams-green\teams-green.pid`. It is
+owned by the running daemon: removing it is also how `stop` requests a graceful
+shutdown, so don't delete it for other reasons while the service is running.
 
 ### Advanced Options
 
@@ -86,15 +94,19 @@ teams-green start --focus-delay 25 --restore-delay 20 --key-process-delay 200
 # Fast timing for performance (if Teams responds quickly)
 teams-green start --focus-delay 10 --key-process-delay 75
 
-# Enable logging to file with rotation
-teams-green start --log-file logs/teams-green.log --log-rotate
+# Enable logging to file with rotation (log-file must be an absolute path)
+teams-green start --log-file C:\path\to\teams-green.log --log-rotate
 
 # Use JSON logging format
-teams-green start --log-format json --log-file logs/teams-green.log
+teams-green start --log-format json --log-file C:\path\to\teams-green.log
 
-# Combine options for troubleshooting
-teams-green start --debug --focus-delay 50 --key-process-delay 150 --log-file debug.log
+# Combine options for troubleshooting (debug mode logs to stdout)
+teams-green start --debug --focus-delay 50 --key-process-delay 150
 ```
+
+Without `--log-file`, a background (non-debug) start writes logs to
+`teams-green.log` next to the PID file (`%LOCALAPPDATA%\teams-green\` by
+default); debug/foreground mode logs to stdout instead.
 
 ### WebSocket API
 
@@ -107,7 +119,9 @@ When WebSocket is enabled, connect to `ws://127.0.0.1:8765` to receive real-time
   "pid": 1234,
   "message": "Service started",
   "timestamp": "2025-01-20T10:30:00Z",
-  "type": "status"
+  "type": "status",
+  "teams_windows": 2,
+  "failure_streak": 0
 }
 ```
 
@@ -121,8 +135,8 @@ When WebSocket is enabled, connect to `ws://127.0.0.1:8765` to receive real-time
 #### Connection Stability Features
 
 - **Ping/Pong Support**: Send `{"type": "ping"}` to test connection health - server responds with `{"type": "pong"}`
-- **Read Timeouts**: 30-second read timeout to detect inactive connections
-- **Extended Timeouts**: 30-second read/write timeouts with 5-minute idle timeout for stability
+- **Read Timeouts**: 60-second read timeout by default (`--websocket-read-timeout`) to detect inactive connections
+- **Extended Timeouts**: 60-second read/write timeouts by default (`--websocket-read-timeout` / `--websocket-write-timeout`), with a 5-minute idle timeout (`--websocket-idle-timeout`) before idle clients are disconnected
 - **Graceful Error Handling**: Timeout errors logged at debug level to reduce noise
 - **Automatic Reconnection**: Clients should implement reconnection logic for best results
 
@@ -137,10 +151,11 @@ When WebSocket is enabled, connect to `ws://127.0.0.1:8765` to receive real-time
 The WebSocket server automatically broadcasts events to all connected clients when:
 
 - Service starts or stops
-- Service state changes
-- Key activity is performed (when debug logging is enabled)
+- Service state changes (including failure warnings and server errors)
+- Teams activity resumes after a failure streak
 
-Events are broadcast using an efficient buffer pool system for optimal memory usage.
+Broadcasts are deadline-bounded per client (a stalled client cannot block the
+service) and are sent concurrently across clients.
 
 ## Configuration
 
@@ -158,19 +173,23 @@ The service accepts the following flags:
 | `--input-threshold`   |       | `2000`  | Consider input active if within this time (ms)                             |
 | `--activity-mode`     |       | `focus` | Activity mode: 'focus' (bring Teams forward) or 'global' (no focus change) |
 | `--log-format`        |       | `text`  | Log format: text or json                                                   |
-| `--log-file`          |       | ``      | Log file path (empty = no file logging)                                    |
-| `--log-rotate`        |       | `false` | Enable log rotation                                                        |
+| `--log-file`          |       | ``      | Log file path, must be absolute (empty = default log next to PID file; debug mode logs to stdout instead) |
+| `--log-rotate`        |       | `false` | Enable log rotation (also rotates during the run, not just at startup)    |
 | `--max-log-size`      |       | `10`    | Maximum log file size in MB                                                |
 | `--max-log-age`       |       | `30`    | Maximum log file age in days                                               |
+| `--pid-file`          |       | ``      | PID file path, all commands (empty = `%LOCALAPPDATA%\teams-green\teams-green.pid`) |
+| `--websocket-read-timeout`  |       | `0`     | WebSocket read timeout in seconds (0 = default 60)                         |
+| `--websocket-write-timeout` |       | `0`     | WebSocket write timeout in seconds (0 = default 60)                        |
+| `--websocket-idle-timeout`  |       | `0`     | WebSocket idle timeout in seconds (0 = default 300)                        |
 
 ### Activity Modes
 
 Teams-Green supports two activity modes:
 
 - focus (default): Attempts to locate and focus a Teams window before sending the F15 key. This provides targeted delivery but may cause a brief taskbar highlight or focus flash.
-- global: Sends the F15 key as a global input event without changing window focus. Use this if window flashing is distracting or focus cannot reliably be changed (e.g., strict system policies).
+- global: Sends the F15 key as a global input event without changing window focus (it still verifies a Teams window exists). Use this if window flashing is distracting or focus cannot reliably be changed (e.g., strict system policies). Note the key goes to the currently focused application, so effectiveness depends on Teams/the foreground app actually receiving it — verify presence stays green in your setup.
 
-Fallback: In focus mode, if focus cannot be set after retries, the service will still attempt to send the key so Teams may register activity. Switch to global mode if you prefer to skip all focus operations.
+Focus mode safety: the key is only sent after Teams focus is verified. If focus cannot be set, no key is sent (it would otherwise land in your foreground app); the failure counts toward the failure streak/backoff instead.
 
 Example:
 
@@ -190,7 +209,7 @@ The timing delays control how the service interacts with Teams windows:
 
 ### Requirements
 
-- Go 1.25 or later
+- Go 1.27.5 or later (see `go.mod`)
 - Windows OS (uses Win32 APIs)
 - Just (for task management)
 
@@ -231,7 +250,7 @@ Teams-Green works by:
 - **Comprehensive Input Detection**: Automatically detects and defers Teams operations when user is actively providing any input (keyboard, mouse clicks, mouse movement, scroll wheel, touch)
 - **Activity-Based Timer Reset**: When any user input is detected, the Teams activity interval is reset, ensuring natural user behavior takes precedence
 - **Efficient Monitoring**: Single Windows API call (GetLastInputInfo) provides comprehensive input detection with minimal system impact
-- **Configurable Sensitivity**: Adjustable input threshold (default 500ms) to tune detection sensitivity
+- **Configurable Sensitivity**: Adjustable input threshold (default 2000ms) to tune detection sensitivity
 - **Enhanced Focus Validation**: Double-checks window focus before and after key sending
 - **Configurable Timing**: Adjustable delays to work with different system performance levels
 - **Post-Send Verification**: Confirms focus state after key operations to detect interference
@@ -275,8 +294,8 @@ Teams-Green works by:
 - **Keyboard Activity**: Any key press will reset the timer
 - **Touch Input**: Touch screen interactions will reset the timer (on supported devices)
 - **Efficient Monitoring**: Uses Windows GetLastInputInfo API - single system call detects all input types with millisecond precision
-- **Configurable Threshold**: Adjust sensitivity with `--input-threshold` flag (default 500ms means any input within last 500ms is considered "active")
-- **Smart Timer Reset**: When activity is detected, the full interval timer is reset (e.g., if interval is 180s, timer resets to 180s from current time)
+- **Configurable Threshold**: Adjust sensitivity with `--input-threshold` flag (default 2000ms means any input within the last 2000ms is considered "active")
+- **Smart Timer Reset**: When activity is detected, the full interval timer is reset (e.g., if the interval is 150s, the next Teams activity is scheduled 150s from the last detected input)
 
 ### WebSocket Connection Issues
 
@@ -293,7 +312,7 @@ Teams-Green works by:
 - WebSocket connections support ping/pong for health checking
 - Clients can send `{"type": "ping"}` to test connection health
 - Server responds with `{"type": "pong"}` messages
-- Extended timeouts (30 seconds read/write, 5 minutes idle) improve stability
+- Default timeouts are 60 seconds read/write and 5 minutes idle (configurable via `--websocket-*-timeout` flags)
 - Automatic client cleanup removes disconnected connections
 
 ### Fine-Tuning Timing
